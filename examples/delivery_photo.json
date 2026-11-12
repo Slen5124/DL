@@ -1,0 +1,10 @@
+{
+  "elements": [
+    {"id": 1, "class": "delivery_sticker", "source": "grounding_dino", "bbox": [402, 610, 588, 702],
+     "det_conf": 0.60, "ocr_text": "망원동 ***-** 010-****-5821", "ocr_conf": 0.95},
+    {"id": 2, "class": "shop_sign", "source": "grounding_dino", "bbox": [40, 80, 380, 160],
+     "det_conf": 0.55, "ocr_text": "행복약국", "ocr_conf": 0.95},
+    {"id": 3, "class": "receipt", "source": "grounding_dino", "bbox": [620, 500, 760, 720],
+     "det_conf": 0.60, "ocr_text": "카페소소 망원점 2026-11-01 아메리카노 4,500", "ocr_conf": 0.93}
+  ]
+}

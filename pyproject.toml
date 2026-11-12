@@ -1,0 +1,28 @@
+[project]
+name = "privacy-guard"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["pillow>=10", "pyyaml>=6", "numpy"]
+
+[project.optional-dependencies]
+heic = ["pillow-heif"]
+dev = ["pytest"]
+# 모델 실행용 (서버). torch는 setup.sh에서 CUDA 버전에 맞춰 따로 설치
+models = [
+  "transformers>=4.40",
+  "accelerate",
+  "diffusers>=0.27",
+  "safetensors",
+  "huggingface_hub>=0.23",
+  "opencv-python-headless",
+  "pyzbar",
+  "qrcode",
+  "paddlepaddle",
+  "paddleocr",
+  "ultralytics",
+  "gradio>=4",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

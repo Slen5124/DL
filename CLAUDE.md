@@ -1,0 +1,76 @@
+# privacy-guard — 프로젝트 맥락
+
+## 한 줄 요약
+SNS에 올릴 사진에서 **위치 노출**(집·동네 특정)과 **신원 노출**(이름·전화·카드번호 등) 위험을 찾아
+두 축 점수(0~100)로 보여주고, 사용자가 고른 요소를 블러·지우기·교체(디퓨전)로 처리하는 시스템.
+딥러닝 수업 팀 프로젝트(약 6명). 발표는 12월 초, 수업은 **눈에 보이는 결과(잘 처리된 사진)**를 중요하게 봄.
+
+## 작업 방식 (꼭 지킬 것)
+- 큰 변경은 **계획을 먼저 보여주고 승인 후 실행**한다.
+- git 커밋·push, GPU 학습 실행 같은 작업은 사용자가 직접 한다. 필요한 명령은 복사해서 쓸 수 있게 제시한다.
+- **원본 파일은 절대 덮어쓰지 않는다.** 출력은 항상 다른 폴더.
+- 파일 삭제는 사용자에게 두세 번 확인한 뒤에만.
+- 설명은 쉬운 말로, 결정이 필요한 건 선택지로 묻는다.
+- `schema.py`(공통 형식)와 `configs/default.yaml`(가중치·기준값)은 팀 공통 약속이다. 바꿀 땐 이유를 말하고 테스트를 같이 고친다.
+
+## 환경
+| 장소 | 용도 | 비고 |
+|---|---|---|
+| 연구실 PC (Windows) `C:\yunhan\personal\DL` | **Claude Code는 여기서만 사용.** 코드 작성·수정, 모델 없는 부분 테스트 | 영문 경로 유지 |
+| 딥노이드 서버 (Linux 컨테이너, NVIDIA H200 141GB) `/app` | 모델 실행, 학습, 데모. **Claude Code 사용 불가, 사용자가 직접 명령 실행** | 인터넷 가능(HF 접속 OK) |
+
+**작업 흐름:** PC에서 코드 수정 → git push(사용자) → 서버에서 git pull·실행(사용자) → 결과·오류를 PC의 Claude Code에 붙여넣기 → 수정.
+- 서버에서 돌릴 명령은 항상 **복사해서 바로 쓸 수 있는 형태**로 제시한다.
+- 모델을 쓰는 코드도 PC에서 **가짜 모델·CPU·작은 입력으로 먼저 돌려볼 수 있게** 짠다 (서버엔 형식 오류 없는 상태로).
+- 서버 실행 결과는 `outputs/run_log.txt`에 요약해서 남기게 짠다 (그 파일만 붙여넣으면 되게).
+
+**서버 주의:** 컨테이너 쓰기 공간이라 재시작되면 파일이 사라질 수 있다(영구 볼륨 확인 전).
+- 코드는 git으로, 학습 결과(LoRA·YOLO 가중치, 자동 정답, 결과 사진)는 **작업이 끝날 때마다** 개인 PC로 복사.
+- 가중치 캐시와 패키지는 `setup.sh` 한 번으로 복구 가능하므로 백업 불필요.
+- 결과물은 전부 `outputs/` 아래에 모은다(내려받기 쉽게).
+
+## 파이프라인 (최종)
+0. 입력 전처리: 회전 반영 → GPS 분리 → 메타데이터 삭제 → 작업 사본(긴 변 2048)
+1. 탐지: 위험물 14종(Less: Grounding DINO tiny / Full: YOLO 학생 + G-DINO 혼합, SAHI는 옵션),
+   QR·바코드(OpenCV+pyzbar, 해독까지), 타인 얼굴(YuNet), 창밖 풍경(CLIP B/16 장면 점수)
+2. OCR + 패턴: PaddleOCR 한국어 → 주소·동호수·동 이름·전화·카드(룬)·주민번호·차량·예약번호·이름·탑승권 QR
+3. CLIP 재분류: 카드류(명함·신분증·결제 카드) 구분, '기타' 제외
+4. 마스크 규칙(SAM 안 씀): 글자 위험물=글자 영역, 물건=상자, 얼굴=타원, 조금 넓힘
+5. 정보 항목: 요소 → 노출된 정보(정확한 주소, 동네 단서, 이름, 전화…), 같은 정보는 하나로
+6. 두 축 점수: 점수 = 100 × (1 − Π(1 − 가중치 × 확신도)), 이름+전화/소속은 조합 0.85, 낮은 확신도는 '확인 필요'
+7. 사용자 선택(Gradio): 요소별 유지·지우기·교체·블러, 점수 즉시 갱신
+8. 처리: 블러, 가짜 QR, LaMa 지우기, 교체(SD 1.5 인페인팅, Full은 + LoRA). 마스크 주변만 잘라 생성 후 붙임
+9. 품질 검사·재평가: 새 글자 생기면 탈락, 재탐지 후 점수, 실패 시 8 재시도(최대 3회)
+
+위험물 14종: address_sign, apt_unit, shop_sign, license_plate, transit_sign, parcel_mail,
+delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, medicine
+(+ 모듈: qr_code, face, window_view)
+
+## Less / Full
+- **Less(먼저)**: 학습 없음. 위 파이프라인을 사전학습 모델 + 규칙으로 완성. 데모 사진 30~50장이면 충분.
+- **Full(나중)**: 학습 2개를 설정 스위치로 끼움.
+  - 탐지 증류: G-DINO 조합의 자동 정답 → YOLO(작은 버전) 학습. 목적은 정확도가 아니라 **속도**.
+  - LoRA: 한국 사진에 위험물 없는 곳만 구멍 뚫어 '구멍 채우기' 자기지도 학습. 실험 R0~R5는 SD 1.5,
+    SDXL 최종 학습 여부는 데모 보고 결정.
+- 스위치: `switches.detector: teacher|student|hybrid`, `switches.use_lora: true|false`
+- 설명 문장은 Florence-2 대신 고정 문장. CLIP은 B/16 기본.
+
+## 데이터 규칙
+- 실제 신분증·여권·카드 사진 사용 금지(견본·가짜로 대체). 타인 얼굴 크게 나온 사진 제외.
+- `raw/`, `clean/`, `meta/`(GPS·파일명 대응표)는 커밋 금지(.gitignore).
+- 평가용으로 뺀 100장 목록(`meta/holdout.txt`)은 증류·LoRA 학습에서 **반드시 제외**.
+- 사람이 만든 탐지 정답은 보류 중. 평가 코드는 정답이 있으면 정확도까지, 없으면 일치율·속도만.
+
+## 코드 상태
+- 1단계 완료(테스트 26개 통과): schema, config, preprocess, patterns, info, score, pipeline(요소 JSON → 점수), prep_gallery
+- 다음 2단계: 탐지 모듈(G-DINO tiny via transformers, QR, YuNet, CLIP 장면), OCR·CLIP 재분류, 마스크 규칙,
+  자동 정답 COCO 내보내기, 갤러리 얼굴 블러 → `pipeline.analyze_image`에 Stage로 연결
+- 이후: 3단계 처리·검사, 4단계 Gradio, 5단계 LoRA, 6단계 증류, 7단계 평가
+
+## 자주 쓰는 명령
+```bash
+bash setup.sh                       # 서버 환경 + 가중치 준비 (재시작 후에도 이것만)
+pytest                              # 규칙 부분 테스트
+python -m pg.pipeline --elements examples/delivery_photo.json
+python scripts/prep_gallery.py --raw raw --clean clean --meta meta
+```

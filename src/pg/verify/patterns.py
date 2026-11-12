@@ -1,0 +1,183 @@
+"""OCR 글자에서 개인정보 패턴을 찾는 규칙 (2단계).
+
+모델 없이 정규식과 검증 공식만 사용한다. 새 패턴은 PATTERN_FUNCS에 추가.
+반환값의 value는 '같은 정보인지' 판정할 때 쓰는 정규화 값이다.
+"""
+from __future__ import annotations
+
+import re
+from typing import Callable
+
+from pg.schema import PatternHit
+
+# ---------- 검증 공식 ----------
+
+def luhn_ok(digits: str) -> bool:
+    """카드번호 검증 공식 (룬 알고리즘)."""
+    if not digits.isdigit() or not (13 <= len(digits) <= 19):
+        return False
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        n = int(ch)
+        if i % 2 == 1:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def _only_digits(s: str) -> str:
+    return re.sub(r"\D", "", s)
+
+
+# ---------- 개별 패턴 ----------
+
+_PHONE_FULL = re.compile(r"(?<!\d)(01[016789]|0[2-6]\d?)[-.\s]?(\d{3,4})[-.\s]?(\d{4})(?!\d)")
+_PHONE_MASKED = re.compile(r"(?<!\d)(?:01[016789][-.\s]?)?[*xX]{3,4}[-.\s]?(\d{4})(?!\d)")
+
+
+def find_phone(text: str) -> list[PatternHit]:
+    hits = []
+    for m in _PHONE_FULL.finditer(text):
+        hits.append(PatternHit("phone_full", _only_digits(m.group(0)), m.group(0)))
+    for m in _PHONE_MASKED.finditer(text):
+        hits.append(PatternHit("phone_partial", "tail:" + m.group(1), m.group(0)))
+    return hits
+
+
+_CARD = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+
+
+def find_card_number(text: str) -> list[PatternHit]:
+    hits = []
+    for m in _CARD.finditer(text):
+        d = _only_digits(m.group(0))
+        if len(d) in (15, 16) and luhn_ok(d):
+            hits.append(PatternHit("card_number", d, m.group(0)))
+    return hits
+
+
+_RRN = re.compile(r"(?<!\d)(\d{2})(\d{2})(\d{2})[-\s]?([1-4])(\d{6})(?!\d)")
+
+
+def find_rrn(text: str) -> list[PatternHit]:
+    hits = []
+    for m in _RRN.finditer(text):
+        month, day = int(m.group(2)), int(m.group(3))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            hits.append(PatternHit("rrn", _only_digits(m.group(0)), m.group(0)))
+    return hits
+
+
+_PLATE = re.compile(r"(?<!\d)(\d{2,3})\s?([가-힣])\s?(\d{4})(?!\d)")
+
+
+def find_plate(text: str) -> list[PatternHit]:
+    return [PatternHit("vehicle_plate", "".join(m.groups()), m.group(0)) for m in _PLATE.finditer(text)]
+
+
+_ROAD = re.compile(r"([가-힣0-9]{1,10}(?:대로|로|길))\s?(\d{1,4}(?:-\d{1,4})?)(?!\d)")
+
+
+def find_road_address(text: str) -> list[PatternHit]:
+    hits = []
+    for m in _ROAD.finditer(text):
+        hits.append(PatternHit("road_address", f"{m.group(1)} {m.group(2)}", m.group(0)))
+    return hits
+
+
+_UNIT_FULL = re.compile(r"(?<!\d)(\d{1,4})\s?동\s?(\d{1,4})\s?호")
+_UNIT_DONG = re.compile(r"(?<!\d)(\d{2,4})\s?동(?![가-힣])")
+_UNIT_HO = re.compile(r"(?<!\d)(\d{3,4})\s?호(?![가-힣])")
+
+
+def find_apt_unit(text: str) -> list[PatternHit]:
+    hits = []
+    full_spans = []
+    for m in _UNIT_FULL.finditer(text):
+        hits.append(PatternHit("apt_unit", f"{m.group(1)}동{m.group(2)}호", m.group(0)))
+        full_spans.append(m.span())
+
+    def inside(span):
+        return any(a <= span[0] and span[1] <= b for a, b in full_spans)
+
+    for rx, suffix in ((_UNIT_DONG, "동"), (_UNIT_HO, "호")):
+        for m in rx.finditer(text):
+            if not inside(m.span()):
+                hits.append(PatternHit("apt_unit", f"{m.group(1)}{suffix}", m.group(0)))
+    return hits
+
+
+_DONG_NAME = re.compile(r"(?<![가-힣0-9])([가-힣]{1,6}(?:동|읍|면))(?![가-힣0-9])")
+_DONG_STOPWORDS = {"자동", "이동", "운동", "활동", "행동", "작동", "변동", "공동", "가동", "출동", "연동", "진동", "감동", "노동"}
+
+
+def find_dong_name(text: str) -> list[PatternHit]:
+    hits = []
+    for m in _DONG_NAME.finditer(text):
+        name = m.group(1)
+        if name not in _DONG_STOPWORDS and len(name) >= 2:
+            hits.append(PatternHit("dong", name, name))
+    return hits
+
+
+_BOOKING_CTX = re.compile(r"(예약\s?번호|확인\s?번호|PNR|Booking|Confirmation|Reservation)", re.I)
+_BOOKING = re.compile(r"(?<![A-Z0-9])([A-Z0-9]{6})(?![A-Z0-9])")
+
+
+def find_booking_ref(text: str) -> list[PatternHit]:
+    if not _BOOKING_CTX.search(text):
+        return []
+    hits = []
+    for m in _BOOKING.finditer(text):
+        code = m.group(1)
+        if re.search(r"[A-Z]", code):
+            hits.append(PatternHit("booking_ref", code, code))
+    return hits
+
+
+_NAME_CTX = re.compile(
+    r"(받는\s?분|받는\s?사람|수령인|성명|이름|고객명|Name)\s*[:：]?\s*([가-힣]{2,4}|[A-Z][a-zA-Z]+(?:\s[A-Z][a-zA-Z]+)?)"
+)
+
+
+def find_name(text: str) -> list[PatternHit]:
+    return [PatternHit("name", m.group(2), m.group(0)) for m in _NAME_CTX.finditer(text)]
+
+
+PATTERN_FUNCS: list[Callable[[str], list[PatternHit]]] = [
+    find_card_number, find_rrn, find_phone, find_plate, find_road_address,
+    find_apt_unit, find_dong_name, find_booking_ref, find_name,
+]
+
+
+def find_patterns(text: str) -> list[PatternHit]:
+    """글자 전체에서 패턴을 찾고 (type, value) 기준으로 중복을 없앤다."""
+    if not text:
+        return []
+    seen, out = set(), []
+    card_digits = set()
+    for fn in PATTERN_FUNCS:
+        for h in fn(text):
+            if h.type == "card_number":
+                card_digits.add(h.value)
+            # 카드번호 일부가 전화번호로 다시 잡히는 것 방지
+            if h.type.startswith("phone") and any(_only_digits(h.raw) in c for c in card_digits):
+                continue
+            key = (h.type, h.value)
+            if key not in seen:
+                seen.add(key)
+                out.append(h)
+    return out
+
+
+def qr_patterns(qr_data: str) -> list[PatternHit]:
+    """QR 해독 결과 판정. 탑승권(BCBP)은 'M1'로 시작한다."""
+    if not qr_data:
+        return []
+    hits = []
+    if qr_data.startswith("M1") and len(qr_data) >= 40:
+        hits.append(PatternHit("boarding_pass", qr_data[:23].strip(), qr_data[:23]))
+    hits.extend(find_patterns(qr_data))
+    return hits
