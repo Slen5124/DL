@@ -5,6 +5,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# NVIDIA 공식 이미지(nvcr.io/nvidia/pytorch)는 pip 설치 버전을 고정하는 설정(PIP_CONSTRAINT)이 걸려 있어
+# 우리 가상환경에 다른 PyTorch를 설치할 때 충돌한다. 이 스크립트 안에서만 해제한다.
+unset PIP_CONSTRAINT || true
+
 export HF_HOME="${HF_HOME:-$PWD/hf_cache}"
 echo "[1/6] 가중치 캐시 위치: $HF_HOME"
 
@@ -24,7 +28,15 @@ if command -v conda >/dev/null 2>&1; then
 else
   PY=python3
   "$PY" -c 'import sys; assert sys.version_info >= (3,10), "Python 3.10 이상 필요"'
-  [ -d .venv ] || "$PY" -m venv .venv
+  # 공용 파드의 기본 파이썬은 건드리지 않고, 프로젝트 폴더 안 가상환경(.venv)에만 설치
+  if [ ! -d .venv ]; then
+    if ! "$PY" -m venv .venv 2>/dev/null; then
+      rm -rf .venv
+      echo "  venv 도구가 없어 설치합니다 (python3-venv)"
+      apt-get update -qq && apt-get install -y -qq python3-venv >/dev/null
+      "$PY" -m venv .venv
+    fi
+  fi
   source .venv/bin/activate
   ACTIVATE="source $PWD/.venv/bin/activate"
 fi
