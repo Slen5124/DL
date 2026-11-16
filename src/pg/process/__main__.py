@@ -1,0 +1,230 @@
+"""3단계 CLI: 2단계 결과 폴더 → 처리된 사진.
+
+    python -m pg.process --analysis outputs/analyze_1116_1400/street          # 사진 하나
+    python -m pg.process --analysis outputs/analyze_1116_1400/street --actions my_actions.json
+    python -m pg.process --analysis outputs/analyze_1116_1400                 # 폴더 전체
+
+처리 선택: 기본은 analysis.json의 요소별 추천(action).
+  - 사진 폴더 안에 actions.json({요소id: keep|blur|erase|replace|fake_qr})이 있으면 자동으로 덮어씀
+  - --actions 는 사진 하나를 처리할 때만 (사진 폴더의 actions.json보다 우선)
+사진마다 <out>/<이름>/ 에 저장: safe.jpg(원본 해상도, 메타데이터 없음), compare.png, report.json,
+  candidates/(교체 후보), reeval/(재분석 작업 파일). 2단계 결과 폴더와 원본 사진은 읽기만 한다.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+import traceback
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from pg.config import load_config, project_path
+from pg.process.core import Engines, default_engines, resolve_actions, run_with_qa
+from pg.schema import Element
+
+DEFAULT_LOG = Path("outputs") / "run_log.txt"
+
+
+@dataclass
+class PhotoInput:
+    name: str
+    dir: Path
+    original: np.ndarray
+    elements: list[Element]
+    scale: float
+    scores_before: dict[str, float]
+
+
+def find_photo_dirs(path: Path) -> list[Path]:
+    if (path / "analysis.json").exists():
+        return [path]
+    return sorted(p for p in path.iterdir() if p.is_dir() and (p / "analysis.json").exists())
+
+
+def load_photo(photo_dir: Path) -> PhotoInput:
+    a = json.loads((photo_dir / "analysis.json").read_text(encoding="utf-8"))
+    img_info = a.get("image", {}) or {}
+    orig_name = img_info.get("original_file")
+    orig = photo_dir / orig_name if orig_name else next(iter(sorted(photo_dir.glob("*_original.jpg"))), None)
+    if orig is None or not orig.exists():
+        raise FileNotFoundError(f"{photo_dir}: 원본 해상도 사본(*_original.jpg)이 없음")
+    with Image.open(orig) as im:
+        original = np.asarray(im.convert("RGB"))
+    elements = [Element.from_dict(d) for d in a["elements"]]
+    scores = {ax: float(s["score"]) for ax, s in (a.get("scores", {}) or {}).items()}
+    return PhotoInput(photo_dir.name, photo_dir, original, elements, float(img_info.get("scale", 1.0)), scores)
+
+
+def load_actions(path: Optional[Path]) -> dict[int, str]:
+    if path is None or not Path(path).exists():
+        return {}
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return {int(k): str(v) for k, v in data.items()}
+
+
+# ---------------- 비교 그림 ----------------
+
+def _font(cfg: dict[str, Any], size: int):
+    path = project_path(((cfg.get("process", {}) or {}).get("output", {}) or {}).get("font", "models/fonts/NanumGothic.ttf"))
+    if path.exists():
+        try:
+            return ImageFont.truetype(str(path), size), True
+        except OSError:
+            pass
+    try:
+        return ImageFont.load_default(size=size), False
+    except TypeError:
+        return ImageFont.load_default(), False
+
+
+def draw_compare(before: np.ndarray, after: np.ndarray, scores_before: dict, scores_after: Optional[dict],
+                 cfg: dict[str, Any], out_path: Path) -> None:
+    width = int(((cfg.get("process", {}) or {}).get("output", {}) or {}).get("compare_width", 1600))
+    half = width // 2
+    b, a = Image.fromarray(before), Image.fromarray(after)
+    h = max(1, round(b.height * half / b.width))
+    b, a = b.resize((half, h), Image.LANCZOS), a.resize((half, h), Image.LANCZOS)
+    font, korean = _font(cfg, max(16, width // 60))
+    head = max(40, width // 30)
+    canvas = Image.new("RGB", (half * 2, h + head), (255, 255, 255))
+    canvas.paste(b, (0, head))
+    canvas.paste(a, (half, head))
+    d = ImageDraw.Draw(canvas)
+
+    def label(title_ko, title_en, s):
+        if not s:
+            return (title_ko if korean else title_en) + (" (재분석 없음)" if korean else " (not re-analyzed)")
+        loc, ide = s.get("location", 0.0), s.get("identity", 0.0)
+        return (f"{title_ko}  위치 {loc:.1f} / 신원 {ide:.1f}" if korean
+                else f"{title_en}  location {loc:.1f} / identity {ide:.1f}")
+
+    d.text((10, head // 4), label("처리 전", "BEFORE", scores_before), fill=(0, 0, 0), font=font)
+    d.text((half + 10, head // 4), label("처리 후", "AFTER", scores_after), fill=(0, 0, 0), font=font)
+    canvas.save(out_path)
+
+
+# ---------------- 사진 하나 ----------------
+
+def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: Engines,
+                  overrides: Optional[dict[int, str]] = None) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    summary: dict[str, Any] = {"name": photo_dir.name, "errors": [], "counts": {}, "before": None, "after": None,
+                               "rounds": 0, "fallbacks": 0, "retries": 0}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ph = load_photo(photo_dir)
+        if overrides is None:
+            overrides = load_actions(photo_dir / "actions.json")
+        actions, notes = resolve_actions(ph.elements, overrides, cfg)
+        requested = {e.id: str(overrides.get(e.id, e.action)) for e in ph.elements}
+        save_c = bool(((cfg.get("process", {}) or {}).get("output", {}) or {}).get("save_candidates", True))
+        res = run_with_qa(ph.original, ph.elements, actions, ph.scale, cfg, engines, notes,
+                          cand_dir=out_dir / "candidates" if save_c else None, workdir=out_dir / "reeval",
+                          requested=requested)
+        q = int(((cfg.get("process", {}) or {}).get("output", {}) or {}).get("jpeg_quality", 95))
+        Image.fromarray(res.image).save(out_dir / "safe.jpg", quality=q)       # 새로 저장 → 메타데이터 없음
+        after = ({ax: s.score for ax, s in res.after.scores.items()} if res.after is not None else None)
+        draw_compare(ph.original, res.image, ph.scores_before, after, cfg, out_dir / "compare.png")
+
+        counts: dict[str, int] = {}
+        for r in res.records:
+            counts[r["applied"]] = counts.get(r["applied"], 0) + 1
+        summary.update(before=ph.scores_before, after=after, counts=counts, rounds=res.rounds,
+                       retries=sum(max(0, r["attempts"] - 1) for r in res.records),
+                       fallbacks=sum(1 for r in res.records if r["applied"] != r["action"]),
+                       residual=sum(1 for r in res.records if r["residual"]))
+        report = {
+            "image_id": ph.name, "source_dir": str(photo_dir), "scale": ph.scale,
+            "original_size": [int(ph.original.shape[1]), int(ph.original.shape[0])],
+            "erase_engine": engines.erase_status,
+            "actions": {str(k): v for k, v in actions.items()},
+            "elements": res.records,
+            "kept": [e.id for e in ph.elements if actions.get(e.id) == "keep"],
+            "scores": {"before": ph.scores_before, "after": after},
+            "reanalysis_rounds": res.rounds,
+            "after_reasons": ({ax: s.top_reasons for ax, s in res.after.scores.items()} if res.after else None),
+        }
+    except Exception as ex:
+        summary["errors"].append(" ".join(f"{type(ex).__name__}: {ex}".split())[:300])
+        (out_dir / "errors.txt").write_text(traceback.format_exc(), encoding="utf-8")
+        report = {"image_id": photo_dir.name, "error": summary["errors"][-1]}
+    summary["seconds"] = round(time.perf_counter() - t0, 2)
+    report["seconds"] = summary["seconds"]
+    (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return summary
+
+
+def log_line(s: dict[str, Any]) -> str:
+    c = s.get("counts", {})
+    counts = " ".join(f"{k} {c.get(k, 0)}" for k in ["blur", "erase", "replace", "fake_qr"])
+    if s.get("before") and s.get("after"):
+        b, a = s["before"], s["after"]
+        sc = f"위치 {b['location']:.1f}→{a['location']:.1f} 신원 {b['identity']:.1f}→{a['identity']:.1f}"
+    elif s.get("before"):
+        sc = f"위치 {s['before']['location']:.1f}→? 신원 {s['before']['identity']:.1f}→? (재분석 없음)"
+    else:
+        sc = "점수 -"
+    err = "; ".join(s["errors"]) if s["errors"] else "-"
+    return (f"{s['name']} | 처리 {s.get('seconds', 0):.1f}s ({counts}) | 재분석 {s.get('rounds', 0)} "
+            f"재시도 {s.get('retries', 0)} 대체 {s.get('fallbacks', 0)} 잔여 {s.get('residual', 0)} | {sc} | 오류: {err}")
+
+
+def _append_log(log_path: Path, lines: list[str]) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "a", encoding="utf-8") as f:
+        for line in lines:
+            f.write(line.replace("\n", " ") + "\n")
+
+
+def run(analysis: Path, out: Path, cfg: dict[str, Any], actions_file: Optional[Path] = None,
+        engines: Optional[Engines] = None, log_path: Path = DEFAULT_LOG) -> list[dict[str, Any]]:
+    photos = find_photo_dirs(analysis)
+    if not photos:
+        raise SystemExit(f"{analysis}: analysis.json이 있는 사진 폴더가 없음")
+    a_res, o_res = analysis.resolve(), out.resolve()
+    if o_res == a_res or a_res in o_res.parents or any(o_res == p.resolve() for p in photos):
+        raise SystemExit("--out 이 2단계 결과 폴더와 같거나 그 안입니다. 다른 폴더를 지정하세요 (입력은 읽기만 함).")
+    if actions_file is not None and len(photos) != 1:
+        raise SystemExit("--actions 는 사진 하나를 처리할 때만 씁니다. 폴더 모드는 사진 폴더마다 actions.json을 두세요.")
+    engines = engines or default_engines(cfg)
+    from pg.models import device_name
+    _append_log(log_path, [f"== {datetime.now():%Y-%m-%d %H:%M} | 3단계 처리 | {device_name()} | "
+                           f"지우기 {engines.erase_status} | 사진 {len(photos)} | out: {out} =="])
+    overrides = load_actions(actions_file) if actions_file is not None else None
+    results = []
+    for p in photos:
+        s = process_photo(p, out / p.name, cfg, engines, overrides)
+        line = log_line(s)
+        print(line, flush=True)
+        _append_log(log_path, [line])
+        results.append(s)
+    return results
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    from pg.models import limit_threads
+    limit_threads()
+    ap = argparse.ArgumentParser(description="2단계 결과 → 블러·지우기·교체·가짜 QR + 품질 검사")
+    ap.add_argument("--analysis", required=True, help="2단계 결과 폴더 (사진 하나 또는 여러 사진이 든 폴더)")
+    ap.add_argument("--actions", default=None, help="처리 선택 JSON (사진 하나일 때만)")
+    ap.add_argument("--out", default=None, help="결과 폴더 (기본 outputs/process_MMDD_HHMM)")
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--log", default=str(DEFAULT_LOG))
+    ap.add_argument("--no-reanalyze", action="store_true", help="사진 전체 재분석 생략 (빠른 확인용)")
+    args = ap.parse_args(argv)
+    cfg = load_config(args.config)
+    if args.no_reanalyze:
+        cfg.setdefault("process", {}).setdefault("qa", {})["reanalyze"] = False
+    out = Path(args.out) if args.out else Path("outputs") / f"process_{datetime.now():%m%d_%H%M}"
+    run(Path(args.analysis), out, cfg, Path(args.actions) if args.actions else None, log_path=Path(args.log))
+    print(f"결과: {out}")
+
+
+if __name__ == "__main__":
+    main()

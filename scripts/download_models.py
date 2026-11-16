@@ -1,17 +1,23 @@
 """Less 버전에 필요한 공개 가중치를 미리 받아둔다 (HF_HOME 캐시 + models/ 폴더).
 
-    python scripts/download_models.py            # 전부
-    python scripts/download_models.py --skip-sd  # SD 1.5 인페인팅 빼고
+    python scripts/download_models.py              # 전부
+    python scripts/download_models.py --skip-sd    # SD 1.5 인페인팅 빼고
+    python scripts/download_models.py --only-lama  # LaMa(지우기) 가중치만
 
-PaddleOCR 한국어 모델과 LaMa는 각 모듈을 처음 실행할 때 자동으로 받는다 (2·3단계 코드에서 처리).
+PaddleOCR 한국어 모델은 OCR을 처음 실행할 때 자동으로 받는다 (paddle_cache/).
+LaMa는 models/big-lama.pt 로 받고, config process.erase 의 sha256(없으면 md5)과 비교한다.
+해시가 다르면 3단계에서 LaMa를 쓰지 않고 OpenCV Telea로 대체한다.
 저장소 이름은 바뀔 수 있으니 실패하면 메시지에 나온 이름을 Hugging Face에서 확인할 것.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 import urllib.request
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS_DIR = ROOT / "models"
@@ -57,15 +63,60 @@ def fetch_yunet() -> bool:
         return False
 
 
+def _hashes(path: Path) -> tuple[str, str]:
+    sha, md5 = hashlib.sha256(), hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            sha.update(chunk)
+            md5.update(chunk)
+    return sha.hexdigest(), md5.hexdigest()
+
+
+def fetch_lama() -> bool:
+    """LaMa TorchScript 가중치 → models/big-lama.pt, 해시 확인 결과 출력."""
+    cfg = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text(encoding="utf-8"))
+    e = cfg["process"]["erase"]
+    out = ROOT / e.get("model", "models/big-lama.pt")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    print(f"- LaMa (지우기): {e['url']}")
+    if not (out.exists() and out.stat().st_size > 1_000_000):
+        tmp = out.with_suffix(".part")
+        try:
+            urllib.request.urlretrieve(e["url"], tmp)
+            tmp.replace(out)
+        except Exception as ex:
+            print(f"  실패: {ex}")
+            tmp.unlink(missing_ok=True)
+            return False
+    sha, md5 = _hashes(out)
+    print(f"  파일: {out} ({out.stat().st_size / 1e6:.1f} MB)")
+    print(f"  sha256: {sha}")
+    print(f"  md5:    {md5}")
+    if e.get("sha256"):
+        ok = sha.lower() == str(e["sha256"]).lower()
+        print(f"  config sha256과 {'일치' if ok else '불일치 → 3단계에서 LaMa 대신 Telea 사용'}")
+    elif e.get("md5"):
+        ok = md5.lower() == str(e["md5"]).lower()
+        print(f"  config md5와 {'일치 (위 sha256을 config process.erase.sha256에 넣어도 됨)' if ok else '불일치 → 3단계에서 LaMa 대신 Telea 사용'}")
+    else:
+        ok = False
+        print("  config에 해시 값이 없음 → 3단계에서 LaMa 대신 Telea 사용")
+    return ok
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-sd", action="store_true", help="SD 1.5 인페인팅 가중치는 받지 않음")
+    ap.add_argument("--only-lama", action="store_true", help="LaMa(지우기) 가중치만 받음")
     args = ap.parse_args()
+    if args.only_lama:
+        sys.exit(0 if fetch_lama() else 1)
 
     results = [fetch_hf(*m) for m in HF_MODELS]
     if not args.skip_sd:
         results.append(fetch_hf(*SD_MODEL))
     results.append(fetch_yunet())
+    results.append(fetch_lama())
 
     failed = results.count(False)
     print(f"\n가중치 준비: 성공 {len(results) - failed}, 실패 {failed}")

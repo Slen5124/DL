@@ -75,7 +75,12 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
     영어만 있는 자유 글자는 동네 단서 아님, 포함 관계 중복 제거(contain_keep_pairs 예외). 결과 확인: scripts/summarize.py
   - window_view는 창문 영역을 몰라 기본 keep(점수에만 반영)
 - 2단계 남은 것: 자동 정답 COCO 내보내기, 갤러리 얼굴 블러
-- 이후: 3단계 처리·검사, 4단계 Gradio, 5단계 LoRA, 6단계 증류, 7단계 평가
+- 3단계 코드 작성(PC 가짜 엔진 테스트 통과, 파드 실행 확인 전): src/pg/process/ (masks·ops·qa·core·__main__),
+  `python -m pg.process --analysis <2단계 결과>`, scripts/smoke_pod_process.sh
+  - 4단계에서 쓸 함수: process.core.resolve_actions + run_with_qa (이미지 + 요소 + 처리 선택 → 결과)
+  - 재시도: replace 시드1 → 시드2 → 넓혀서 LaMa → 블러 / erase 넓히기 2번 → 블러. 재분석 최대 3회
+  - LaMa는 models/big-lama.pt, config 해시(sha256 없으면 md5)가 다르면 Telea로 대체
+- 이후: 4단계 Gradio, 5단계 LoRA, 6단계 증류, 7단계 평가
 
 ## 자주 쓰는 명령
 ```bash
@@ -84,5 +89,7 @@ pytest                              # 규칙 부분 테스트
 python -m pg.pipeline --elements examples/delivery_photo.json
 python -m pg.analyze --dir 사진폴더            # 사진 → 탐지·OCR·마스크·점수 (결과 outputs/analyze_*, 요약 outputs/run_log.txt)
 bash scripts/smoke_pod.sh 사진폴더             # 파드 빠른 확인 + PaddleOCR 캐시 위치 확인
+python -m pg.process --analysis outputs/smoke_XXXX   # 3단계 처리 (safe.jpg, compare.png, report.json)
+bash scripts/smoke_pod_process.sh outputs/smoke_XXXX  # 파드 3단계 빠른 확인
 python scripts/prep_gallery.py --raw raw --clean clean --meta meta
 ```

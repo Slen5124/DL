@@ -269,3 +269,103 @@ def paddle_ocr_batch(crops_rgb: Sequence[np.ndarray], o: dict | None = None) -> 
         out.append([(np.asarray(p, dtype=float).tolist(), str(t), float(s))
                     for p, t, s in zip(polys, texts, scores) if str(t).strip()])
     return out
+
+
+# ---------------- 3단계: 가중치 해시 ----------------
+
+def file_hashes(path: str | Path) -> tuple[str, str]:
+    """(sha256, md5) 16진수 문자열."""
+    import hashlib
+    sha, md5 = hashlib.sha256(), hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            sha.update(chunk)
+            md5.update(chunk)
+    return sha.hexdigest(), md5.hexdigest()
+
+
+def verify_weights(path: str | Path, sha256: str | None = None, md5: str | None = None) -> tuple[bool, str]:
+    """가중치 파일 확인: sha256이 있으면 sha256, 없으면 md5로 비교. (통과 여부, 설명)"""
+    p = project_path(path)
+    if not p.exists():
+        return False, f"{p.name} 없음"
+    key = ("verify", str(p), p.stat().st_size, p.stat().st_mtime, sha256, md5)
+    if key not in _CACHE:
+        got_sha, got_md5 = file_hashes(p)
+        if sha256:
+            ok = got_sha.lower() == str(sha256).lower()
+            msg = "sha256 일치" if ok else f"sha256 불일치 (받은 파일 {got_sha[:12]}…)"
+        elif md5:
+            ok = got_md5.lower() == str(md5).lower()
+            msg = "md5 일치" if ok else f"md5 불일치 (받은 파일 {got_md5})"
+        else:
+            ok, msg = False, "config에 해시 값이 없음"
+        _CACHE[key] = (ok, msg)
+    return _CACHE[key]
+
+
+# ---------------- 3단계: LaMa (TorchScript) ----------------
+
+def get_lama(path: str | Path):
+    p = project_path(path)
+    key = ("lama", str(p))
+    if key not in _CACHE:
+        import torch
+        _CACHE[key] = torch.jit.load(str(p), map_location=device()).eval()
+    return _CACHE[key]
+
+
+def lama_inpaint(path: str | Path, rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """LaMa 지우기. rgb (H,W,3) uint8, mask (H,W) bool(True=지울 곳) → (H,W,3) uint8.
+    입력은 0~1, 가로·세로를 8의 배수로 채워 넣고(lama-cleaner와 같은 방식) 결과를 원래 크기로 자른다."""
+    import torch
+    model = get_lama(path)
+    h, w = rgb.shape[:2]
+    ph, pw = (8 - h % 8) % 8, (8 - w % 8) % 8
+    img = np.pad(rgb, ((0, ph), (0, pw), (0, 0)), mode="symmetric").astype(np.float32) / 255.0
+    m = np.pad(mask.astype(np.float32), ((0, ph), (0, pw)), mode="symmetric")
+    dev = device()
+    ti = torch.from_numpy(img).permute(2, 0, 1)[None].to(dev)
+    tm = torch.from_numpy((m > 0.5).astype(np.float32))[None, None].to(dev)
+    with torch.inference_mode():
+        out = model(ti, tm)
+    res = out[0].permute(1, 2, 0).float().cpu().numpy()
+    return np.clip(res * 255, 0, 255).astype(np.uint8)[:h, :w]
+
+
+# ---------------- 3단계: SD 1.5 인페인팅 ----------------
+
+def get_sd_inpaint(model_id: str, lora_path: str | Path | None = None):
+    """SD 1.5 인페인팅 파이프라인 (한 번 로드해서 재사용). 안전 필터는 켠 그대로.
+    lora_path가 있으면 LoRA를 붙인다 (5단계에서 연결할 자리)."""
+    key = ("sd_inpaint", model_id, str(lora_path) if lora_path else None)
+    if key not in _CACHE:
+        import torch
+        from diffusers import StableDiffusionInpaintPipeline
+        dev = device()
+        pipe = StableDiffusionInpaintPipeline.from_pretrained(
+            model_id, variant="fp16", torch_dtype=torch.float16 if dev == "cuda" else torch.float32)
+        pipe = pipe.to(dev)
+        pipe.set_progress_bar_config(disable=True)
+        if lora_path:
+            pipe.load_lora_weights(str(project_path(lora_path)))
+        _CACHE[key] = pipe
+    return _CACHE[key]
+
+
+def sd_inpaint(model_id: str, image, mask_image, prompt: str, negative: str, seeds: Sequence[int],
+               steps: int = 30, guidance: float = 7.5, lora_path=None, lora_scale: float = 1.0) -> list[tuple[Any, bool]]:
+    """후보 len(seeds)장 생성 → [(PIL 이미지, 안전 필터에 걸렸는지)]."""
+    import torch
+    pipe = get_sd_inpaint(model_id, lora_path)
+    dev = device()
+    gens = [torch.Generator(device=dev).manual_seed(int(s)) for s in seeds]
+    n = len(seeds)
+    kw: dict[str, Any] = {}
+    if lora_path:
+        kw["cross_attention_kwargs"] = {"scale": lora_scale}
+    out = pipe(prompt=[prompt] * n, negative_prompt=[negative] * n, image=image, mask_image=mask_image,
+               height=image.size[1], width=image.size[0], num_inference_steps=steps, guidance_scale=guidance,
+               generator=gens, **kw)
+    flags = getattr(out, "nsfw_content_detected", None) or [False] * n
+    return list(zip(out.images, [bool(f) for f in flags]))

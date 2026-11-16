@@ -276,3 +276,70 @@ mask:
     text: 6
     bbox: 4
     ellipse: 4
+
+# ---------------------------------------------------------------------------
+# 3단계 처리 (원본 해상도). python -m pg.process
+# ---------------------------------------------------------------------------
+process:
+  blur:
+    mode: gaussian           # gaussian | mosaic
+    sigma_ratio: 0.15        # 블러 강도 = max(min_sigma, 마스크 짧은 변 × sigma_ratio)
+    min_sigma: 6
+    mosaic_blocks: 8         # 모자이크: 마스크 짧은 변을 몇 칸으로 나눌지
+    feather: 6               # 경계를 부드럽게 섞는 폭 (원본 픽셀)
+
+  erase:
+    engine: lama             # lama | telea (lama 가중치가 없거나 해시가 다르면 telea로 대체)
+    model: models/big-lama.pt
+    url: https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt
+    # 가중치 무결성 확인: sha256이 있으면 sha256, 없으면 md5로 비교. 다르면 사용하지 않고 Telea로 대체.
+    # 배포처(Sanster/models GitHub release, lama-cleaner/IOPaint가 사용)는 MD5만 공개한다:
+    #   IOPaint 소스 iopaint/model/lama.py 의 LAMA_MODEL_MD5 (https://github.com/Sanster/IOPaint)
+    # sha256은 공식 공개 값이 없어 비워 둠. md5가 맞는 파일을 받은 뒤 download_models.py가 출력하는 sha256을 넣으면 됨.
+    sha256: null
+    md5: e3aa4aaa15225a33ec84f9f4bc47e500
+    context: 0.5             # 마스크 주변 여유 (마스크 크기 대비)
+    min_crop: 128
+    max_side: 1024           # 잘라낸 영역이 이보다 크면 줄여서 LaMa에 넣고 다시 키움
+    feather: 6
+
+  replace:
+    model: stable-diffusion-v1-5/stable-diffusion-inpainting
+    size: 512                # 생성 크기 (정사각형). 마스크 주변을 정사각형으로 잘라 이 크기로 맞춤
+    context: 0.5
+    min_crop: 128
+    candidates: 3            # 후보 수 (시드 묶음 하나당)
+    seed: 1234               # 묶음 k의 시드 = seed + k × candidates + (0..candidates-1)
+    steps: 30
+    guidance: 7.5
+    feather: 8
+    lora_path: null          # switches.use_lora=true일 때 읽을 LoRA (5단계에서 연결)
+    lora_scale: 0.8
+    prompts:
+      default: "clean plain surface, natural texture, no text"
+      shop_sign: "blank plain signboard, Korean street, no text"
+      address_sign: "blank plain blue metal plate on a wall, no text"
+      transit_sign: "blank plain sign panel, no text"
+      apt_unit: "plain painted concrete wall, no text"
+      license_plate: "blank plain white plate, no characters"
+      window_view: "soft blurry sky and trees outside a window"
+    negative: "text, letters, numbers, logo, watermark, characters, writing, signature"
+
+  fake_qr:
+    text: "https://example.com"   # 바꿔 넣을 무해한 QR 내용
+
+  qa:
+    ocr_min_conf: 0.6        # 처리한 영역에서 이 확신도 이상으로
+    min_chars: 2             # 글자(한글·영문·숫자)가 2개 이상 읽히면 그 후보는 탈락
+    mask_overlap: 0.5        # OCR 줄이 마스크와 이만큼 겹칠 때만 (마스크 밖 원래 글자는 무시)
+    max_attempts: 3          # 사진 전체 재분석 횟수 (요소별 재시도 포함)
+    dilate_step: 8           # 지우기 재시도 때 마스크를 넓히는 폭 (원본 픽셀)
+    reanalyze: true          # 처리한 사진 전체를 2단계로 다시 분석해 전후 점수 비교
+    recapture_iou: 0.3       # 재분석 요소가 처리한 영역과 이만큼 겹치거나
+    recapture_contain: 0.5   # 작은 쪽 면적의 이만큼이 안에 들어가고, 정보 항목이 나오면 '다시 잡힘'
+
+  output:
+    jpeg_quality: 95
+    compare_width: 1600
+    save_candidates: true    # replace 후보 crop을 candidates/ 에 저장
+    font: models/fonts/NanumGothic.ttf   # 있으면 compare.png를 한글로, 없으면 영문
