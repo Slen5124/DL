@@ -149,15 +149,17 @@ def _fmt_timings(t: dict[str, float]) -> str:
     return " ".join(f"{k} {v:.2f}" for k, v in t.items()) + " (s)"
 
 
-def process_one(src: Path, photo_dir: Path, stages: list[Stage], cfg: dict[str, Any]) -> dict[str, Any]:
-    """사진 한 장. 실패해도 예외를 밖으로 던지지 않고 요약 dict에 오류를 담는다."""
+def process_one(src: Path, photo_dir: Path, stages: list[Stage], cfg: dict[str, Any],
+                stem: Optional[str] = None) -> dict[str, Any]:
+    """사진 한 장. 실패해도 예외를 밖으로 던지지 않고 요약 dict에 오류를 담는다.
+    stem: 결과 파일 이름 앞부분 (기본은 원래 파일 이름. 4단계 화면은 'photo' — 파일 이름에 개인정보가 있을 수 있음)"""
     summary: dict[str, Any] = {"name": photo_dir.name, "src": str(src), "timings": {}, "errors": [],
                                "n_elements": 0, "n_rejected": 0, "scores": None}
     photo_dir.mkdir(parents=True, exist_ok=True)
     pre = cfg.get("preprocess", {}) or {}
     t0 = time.perf_counter()
     try:
-        prep = prepare_input(src, photo_dir, stem=src.stem, max_side=pre.get("work_max_side", 2048),
+        prep = prepare_input(src, photo_dir, stem=stem or src.stem, max_side=pre.get("work_max_side", 2048),
                              quality=pre.get("jpeg_quality", 95))
     except Exception as ex:
         summary["timings"]["prep"] = round(time.perf_counter() - t0, 3)

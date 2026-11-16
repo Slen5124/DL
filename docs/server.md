@@ -84,3 +84,24 @@ kubectl get pods -n p-knu                                   # 파드 상태 (게
 kubectl exec -it djung-gpu-shell-v1-worker-0 -n p-knu -- nvidia-smi   # GPU 사용 현황
 ```
 `nvidia-smi`에서 다른 사람 프로세스가 GPU를 쓰고 있으면, 큰 학습은 그게 끝난 뒤 돌린다.
+
+## 7. 4단계 화면 (Gradio) 열기
+앱은 파드 안 `127.0.0.1:7860`에만 열린다 (공개 링크 없음). PC 브라우저까지는 터널로 잇는다:
+**PC 브라우저 → (ssh -L) → 게이트웨이 127.0.0.1:17860 → (kubectl port-forward) → 파드 127.0.0.1:7860**
+
+창 1 · 파드 (게이트웨이에서 `bash ~/attach.sh`):
+```bash
+cd /workspace/yunhan/DL && source .venv/bin/activate && export HF_HOME=$PWD/hf_cache
+python -m pg.app --port 7860        # 모델을 다 불러온 뒤 "Running on local URL: http://127.0.0.1:7860"
+```
+창 2 · 게이트웨이 (새 ssh 창. 공용이라 17860번 사용):
+```bash
+kubectl auth can-i create pods/portforward -n p-knu      # yes 여야 함
+kubectl port-forward -n p-knu pod/djung-gpu-shell-v1-worker-0 17860:7860
+```
+창 3 · PC (PowerShell):
+```powershell
+ssh -N -L 7860:127.0.0.1:17860 djung@155.230.117.43 -p 31112
+```
+PC 브라우저: `http://127.0.0.1:7860`. 끝낼 때는 창 3 → 2 → 1 순서로 Ctrl+C.
+세션 파일은 파드 `outputs/ui_sessions/` 아래에만 생긴다 (화면의 '세션 파일 지우기'로 지움).

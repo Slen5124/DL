@@ -92,7 +92,13 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
   - SD 후보는 가짜 글자 검사(글자 위치 찾기, 마스크 안 면적 1%·0.4%)로 탈락. 재분석의 새 요소는 new_found로 기록만,
     점수 after / after_known(새로 발견 제외)
   - LaMa는 models/big-lama.pt, config 해시(sha256 없으면 md5)가 다르면 Telea로 대체
-- 이후: 4단계 Gradio, 5단계 LoRA, 6단계 증류, 7단계 평가
+- 4단계 화면 작성(PC에서 가짜 모델로 화면 흐름 확인, 파드 실행 확인 전): `python -m pg.app` (gradio 6.32.0 고정)
+  - 로직은 src/pg/ui_logic.py(테스트 대상), 화면은 src/pg/app.py. 127.0.0.1 전용, share 금지(코드 고정)
+  - 세션: outputs/ui_sessions/<시각>/ (photo/ 2단계 결과, actions.json, round1/ safe.jpg·compare.png …).
+    gradio 임시 파일은 outputs/ui_sessions/_gradio_tmp (GRADIO_TEMP_DIR, 시작 때 남은 파일 목록만 알림)
+  - 원문(OCR 글자·정보 값)은 '원문 보기' 체크 때만. 새로 발견 요소는 처리된 사진 기준으로 다음 처리 단위
+  - 접속: 파드 앱 → 게이트웨이 kubectl port-forward 17860:7860 → PC ssh -L 7860:127.0.0.1:17860 (docs/server.md 7절)
+- 이후: 5단계 LoRA, 6단계 증류, 7단계 평가
 
 ## 자주 쓰는 명령
 ```bash
@@ -104,5 +110,6 @@ bash scripts/smoke_pod.sh 사진폴더             # 파드 빠른 확인 + Padd
 python -m pg.process --analysis outputs/smoke_XXXX   # 3단계 처리 (safe.jpg, compare.png, report.json)
 bash scripts/smoke_pod_process.sh outputs/smoke_XXXX  # 파드 3단계 빠른 확인
 python scripts/make_story.py --analysis <2단계 사진 폴더> --process <3단계 사진 폴더> --out outputs/story/x.png  # 발표용 6패널
+python -m pg.app                                      # 4단계 화면 (127.0.0.1:7860, --no-preload)
 python scripts/prep_gallery.py --raw raw --clean clean --meta meta
 ```

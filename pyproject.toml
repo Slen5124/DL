@@ -20,7 +20,7 @@ models = [
   "paddlepaddle",
   "paddleocr",
   "ultralytics",
-  "gradio>=4",
+  "gradio==6.32.0",          # 파드 설치 버전으로 고정 (5.x로 내리면 pillow·pydantic도 내려가서 고정함)
 ]
 
 [tool.pytest.ini_options]
