@@ -47,6 +47,7 @@ class StageRun:
     warnings: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     rejected: list[dict] = field(default_factory=list)     # CLIP이 '기타'로 뺀 후보
+    reclassified: dict[int, list[str]] = field(default_factory=dict)   # CLIP 재분류: id → [원래, 바뀐]
 
 
 def stage_name(stage: Any) -> str:
@@ -69,6 +70,7 @@ def run_stages(image_path: str | Path, stages: list[Stage], cfg: dict[str, Any])
         ex_ = getattr(stage, "extras", None) or {}
         run.warnings += list(ex_.get("warnings", []) or [])
         run.rejected += list(ex_.get("rejected", []) or [])
+        run.reclassified.update(ex_.get("reclassified", {}) or {})
         if ex_.get("note"):
             run.notes.append(str(ex_["note"]))
     return run

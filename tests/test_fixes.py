@@ -99,7 +99,7 @@ def test_apt_unit_text_rule():
     assert unit("B 302")
     assert unit("3층")
     assert unit("101동")
-    assert unit("호")
+    assert not unit("호")                  # 결정 ③: 숫자·영문 바로 뒤일 때만
 
 
 # ---------------- 포함 관계 ----------------

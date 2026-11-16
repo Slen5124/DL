@@ -32,11 +32,14 @@ def summarize_photo(photo_dir: Path, full: bool = False) -> list[str]:
     sc = a["scores"]
     out = [f"== {photo_dir.name} ==  위치 {sc['location']['score']:.1f} [{sc['location']['band']}]"
            f"  신원 {sc['identity']['score']:.1f} [{sc['identity']['band']}]"]
+    reclassified = (a.get("run", {}) or {}).get("reclassified", {}) or {}
     out.append(f"  {'#':>3} {'class':<16} {'det':>5} {'clip_label':<14} {'agree':<5} "
                f"{'위치':>5} {'신원':>5} {'처리':<7} ocr_text")
     for e in a["elements"]:
         c = e.get("contribution", {})
-        out.append(f"  {e['id']:>3} {e['class']:<16} {e.get('det_conf', 0):>5.2f} {e.get('clip_label') or '-':<14} "
+        rc = reclassified.get(str(e["id"]))
+        cls = f"{rc[0]}→{e['class']}" if rc else e["class"]          # CLIP이 바꿨으면 원래→바뀐
+        out.append(f"  {e['id']:>3} {cls:<16} {e.get('det_conf', 0):>5.2f} {e.get('clip_label') or '-':<14} "
                    f"{_agree(e.get('clip_agree')):<5} {c.get('location', 0):>5.1f} {c.get('identity', 0):>5.1f} "
                    f"{e.get('action', ''):<7} {_short(e.get('ocr_text', ''), n)}")
     out.append(f"  신원 근거: {_reasons(sc['identity'].get('top_reasons', []))}")

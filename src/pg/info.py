@@ -43,16 +43,22 @@ def hangul_count(text: str) -> int:
     return len(re.findall(r"[가-힣]", text))
 
 
+# 앞뒤에 문자·숫자·점·하이픈·물결·쉼표가 붙지 않은 독립 숫자 3~4자리 ("1203", "B 302")
+_UNIT_NUM = re.compile(r"(?<![\w.\-~,])\d{3,4}(?![\w.\-~,])")
+# 숫자나 영문 바로 뒤의 동·호·층 ("101동", "3층", "1203호", "B동") — "천호역", "호텔", "동물병원"은 아님
+_UNIT_WORD = re.compile(r"[0-9A-Za-z]\s?[동호층]")
+
+
 def looks_like_unit(text: str) -> bool:
-    """동·호수 글자 대체 규칙: 숫자 3자리 이상 연속, 또는 '동'·'호'·'층' 글자가 있을 때만.
-    ("Name Room No", 지하철 문 번호 "1-1" 같은 글자는 제외)"""
-    return bool(re.search(r"\d{3,}", text) or re.search(r"[동호층]", text))
+    """동·호수 글자 대체 규칙. 날짜("01222.06.20~303.03.18"), 긴 숫자("591435"), "IP-217", "1-1"은 제외."""
+    return bool(_UNIT_NUM.search(text) or _UNIT_WORD.search(text))
 
 
 def pattern_opts(cfg: dict[str, Any]) -> dict[str, Any]:
     """find_patterns에 넘길 config 보조 설정."""
     p = cfg.get("patterns", {}) or {}
-    return {"name_stopwords": p.get("en_name_stopwords"), "myeon_stopwords": p.get("myeon_suffix_stopwords")}
+    return {"name_stopwords": p.get("en_name_stopwords"), "myeon_stopwords": p.get("myeon_suffix_stopwords"),
+            "booking_stopwords": p.get("booking_stopwords")}
 
 
 def clip_says_other_class(e: Element) -> bool:
@@ -63,10 +69,11 @@ def clip_says_other_class(e: Element) -> bool:
 
 
 def is_place_text(text: str, cfg: dict[str, Any]) -> bool:
-    """자유 글자가 동네 단서가 될 만한가: 일반 안내·경고 단어(generic_sign_words)를 뺀 뒤 한글이 2글자 이상."""
-    rest = text
+    """자유 글자가 동네 단서가 될 만한가: 일반 안내·경고 단어(generic_sign_words)를 뺀 뒤 한글이 2글자 이상.
+    OCR이 "주 의"처럼 띄어 읽는 경우가 있어 공백을 지운 글자에서 비교한다."""
+    rest = re.sub(r"\s+", "", text)
     for w in (cfg.get("patterns", {}) or {}).get("generic_sign_words", []) or []:
-        rest = re.sub(re.escape(str(w)), " ", rest, flags=re.I)
+        rest = re.sub(re.escape(re.sub(r"\s+", "", str(w))), "", rest, flags=re.I)
     return hangul_count(rest) >= 2
 
 
@@ -106,9 +113,13 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
     pats: list[PatternHit] = list(e.patterns)
     if readable and not pats:
         pats = find_patterns(e.ocr_text, **pattern_opts(cfg))
+    phone_is_place = e.cls in (cfg.get("phone_as_location_for", []) or [])
     if readable:
         for p in pats:
-            if p.type in PATTERN_TO_INFO and p.type != "boarding_pass":
+            if p.type in ("phone_full", "phone_partial") and phone_is_place:
+                # 간판·정류장·주소판의 전화번호는 개인 신원이 아니라 가게·장소 단서
+                out.append(("neighborhood_clue", "phone:" + p.value, text_conf))
+            elif p.type in PATTERN_TO_INFO and p.type != "boarding_pass":
                 out.append((PATTERN_TO_INFO[p.type], p.value, text_conf))
 
     # 2) QR 해독 결과 (해독됐으면 내용이 확실하므로 탐지 계수만)
@@ -127,7 +138,9 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
         clue = e.ocr_text.split()[0] if e.cls == "receipt" else e.ocr_text
         if not clip_says_other_class(e) and is_place_text(clue, cfg):
             out.append(("neighborhood_clue", "text:" + _compact(clue), text_conf))
-    if readable and e.cls == "apt_unit" and "unit_number" not in found_types and looks_like_unit(e.ocr_text):
+    # 동·호수 글자 대체: 이 요소에서 다른 패턴(번호판·전화·주소 등)이 하나도 안 나왔을 때만
+    if (readable and e.cls == "apt_unit" and not pats and "unit_number" not in found_types
+            and looks_like_unit(e.ocr_text)):
         out.append(("unit_number", "text:" + _compact(e.ocr_text), text_conf))
     allowed = class_info_allowed(e, cfg)
     if e.cls == "id_document" and allowed:
@@ -140,7 +153,17 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
         out.append(("face", f"face:{e.id}", det))
     if e.cls == "window_view":
         out.append(("neighborhood_clue", "window_view", det))
-    return out
+    return one_clue_per_element(out)
+
+
+def one_clue_per_element(out: list[tuple[str, str, float]]) -> list[tuple[str, str, float]]:
+    """한 요소에서 나온 neighborhood_clue는 하나만 (간판의 상호명과 전화번호가 위치 점수를 두 번 올리지 않게).
+    확신도가 가장 높은 것, 같으면 상호명 글자(text:) 쪽. 다른 요소의 단서끼리는 따로 센다."""
+    clues = [x for x in out if x[0] == "neighborhood_clue"]
+    if len(clues) <= 1:
+        return out
+    best = max(clues, key=lambda x: (x[2], x[1].startswith("text:")))
+    return [x for x in out if x[0] != "neighborhood_clue" or x is best]
 
 
 def build_info_items(

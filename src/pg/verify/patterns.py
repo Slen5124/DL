@@ -75,14 +75,31 @@ PLATE_CHARS = (
     "가나다라마거너더러머버서어저고노도로모보소오조구누두루무부수우주"
     "아바사자배하허호육해공국합"
 )
-_PLATE = re.compile(rf"(?<!\d)(\d{{2,3}})\s?([{PLATE_CHARS}])\s?(\d{{4}})(?!\d)")
+# 숫자·한글·숫자 사이에 OCR 잡음 문자(공백 © · - •)가 0~3개 끼어도 허용
+_PLATE_NOISE = r"[\s©·\-•]{0,3}"
+# 신형: 지역명 없음 → 가운데 글자는 번호판 글자 목록만
+_PLATE = re.compile(rf"(?<!\d)(\d{{2,3}}){_PLATE_NOISE}([{PLATE_CHARS}]){_PLATE_NOISE}(\d{{4}})(?!\d)")
+# 구형: 지역명이 앞에 붙음 → 지역명 자체가 강한 증거라 가운데 글자는 아무 한글 (OCR이 '고'를 '그'로 읽는 경우 등)
+PLATE_REGIONS = "서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주"
+_PLATE_OLD = re.compile(rf"({PLATE_REGIONS})\s?(\d{{1,2}}){_PLATE_NOISE}([가-힣]){_PLATE_NOISE}(\d{{4}})(?!\d)")
 
 
 def find_plate(text: str) -> list[PatternHit]:
-    return [PatternHit("vehicle_plate", "".join(m.groups()), m.group(0)) for m in _PLATE.finditer(text)]
+    hits, spans = [], []
+    for m in _PLATE_OLD.finditer(text):
+        hits.append(PatternHit("vehicle_plate", "".join(m.groups()), m.group(0)))
+        spans.append(m.span())
+    for m in _PLATE.finditer(text):
+        if any(m.start() < e and s < m.end() for s, e in spans):   # 구형으로 이미 잡힌 부분
+            continue
+        hits.append(PatternHit("vehicle_plate", "".join(m.groups()), m.group(0)))
+    return hits
 
 
-_ROAD = re.compile(r"([가-힣0-9]{1,10}(?:대로|로|길))\s?(\d{1,4}(?:-\d{1,4})?)(?!\d)")
+# 도로명과 번호 사이에 로마자 표기("Usanchogyo-gil", "Jingwan 1-ro")가 끼어도 인식.
+# 로마자 부분은 -ro / -gil / -daero 로 끝나는 형태만 건너뛴다 (오탐 방지)
+_ROAD_ROMAN = r"(?:[A-Za-z][A-Za-z0-9]*(?:[ -][A-Za-z0-9]+)*-(?i:daero|ro|gil)\s?)"
+_ROAD = re.compile(r"([가-힣0-9]{1,10}(?:대로|로|길))\s?" + _ROAD_ROMAN + r"?(\d{1,4}(?:-\d{1,4})?)(?!\d)")
 
 
 def find_road_address(text: str) -> list[PatternHit]:
@@ -139,14 +156,27 @@ _BOOKING_CTX = re.compile(r"(예약\s?번호|확인\s?번호|PNR|Booking|Confirm
 _BOOKING = re.compile(r"(?<![A-Z0-9])([A-Z0-9]{6})(?![A-Z0-9])")
 
 
-def find_booking_ref(text: str) -> list[PatternHit]:
-    if not _BOOKING_CTX.search(text):
-        return []
-    hits = []
-    for m in _BOOKING.finditer(text):
-        code = m.group(1)
-        if re.search(r"[A-Z]", code):
-            hits.append(PatternHit("booking_ref", code, code))
+DEFAULT_BOOKING_STOPWORDS = ("TICKET", "BOARDING", "PASS", "FLIGHT", "GATE", "SEAT", "CLASS", "NAME",
+                             "NUMBER", "ETKT", "BAGGAGE")
+BOOKING_WINDOW = 20      # 키워드 끝에서 이 글자 수 안에서 시작하는 토큰만
+
+
+def find_booking_ref(text: str, stopwords=None) -> list[PatternHit]:
+    """키워드 뒤 20자 안의 첫 번째 6자리 대문자·숫자 토큰(영문 1자 이상)만. 키워드마다 최대 1개.
+    금지어(TICKET 등)와 바로 뒤에 '/'가 붙은 토큰(LEVINE/JOHN 같은 이름 표기)은 건너뛴다."""
+    stop = {str(w).upper() for w in (DEFAULT_BOOKING_STOPWORDS if stopwords is None else stopwords)}
+    hits, seen = [], set()
+    for ctx in _BOOKING_CTX.finditer(text):
+        for m in _BOOKING.finditer(text, ctx.end()):
+            if m.start() - ctx.end() > BOOKING_WINDOW:
+                break
+            code = m.group(1)
+            if not re.search(r"[A-Z]", code) or code in stop or text[m.end():m.end() + 1] == "/":
+                continue
+            if code not in seen:
+                seen.add(code)
+                hits.append(PatternHit("booking_ref", code, code))
+            break
     return hits
 
 
@@ -178,10 +208,11 @@ PATTERN_FUNCS: list[Callable[[str], list[PatternHit]]] = [
 ]
 
 
-def find_patterns(text: str, name_stopwords=None, myeon_stopwords=None) -> list[PatternHit]:
+def find_patterns(text: str, name_stopwords=None, myeon_stopwords=None, booking_stopwords=None) -> list[PatternHit]:
     """글자 전체에서 패턴을 찾고 (type, value) 기준으로 중복을 없앤다.
     name_stopwords: 영어 이름에서 뺄 단어 (None이면 기본값, config patterns.en_name_stopwords)
-    myeon_stopwords: 읍·면으로 치지 않을 어미 (None이면 기본값, config patterns.myeon_suffix_stopwords)"""
+    myeon_stopwords: 읍·면으로 치지 않을 어미 (None이면 기본값, config patterns.myeon_suffix_stopwords)
+    booking_stopwords: 예약번호가 아닌 단어 (None이면 기본값, config patterns.booking_stopwords)"""
     if not text:
         return []
     seen, out = set(), []
@@ -191,6 +222,8 @@ def find_patterns(text: str, name_stopwords=None, myeon_stopwords=None) -> list[
             hits = fn(text, name_stopwords)
         elif fn is find_dong_name:
             hits = fn(text, myeon_stopwords)
+        elif fn is find_booking_ref:
+            hits = fn(text, booking_stopwords)
         else:
             hits = fn(text)
         for h in hits:

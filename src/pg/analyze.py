@@ -176,7 +176,8 @@ def process_one(src: Path, photo_dir: Path, stages: list[Stage], cfg: dict[str, 
         "gps_found": prep.gps is not None,          # 좌표 값은 결과 파일에 남기지 않음
     }
     d["run"] = {"timings": summary["timings"], "errors": run.errors, "warnings": run.warnings, "notes": run.notes,
-                "n_rejected": len(run.rejected)}
+                "n_rejected": len(run.rejected),
+                "reclassified": {str(k): v for k, v in run.reclassified.items()}}   # CLIP 재분류 원래→바뀐
 
     (photo_dir / "elements.json").write_text(
         json.dumps({"image_id": photo_dir.name, "elements": [e.to_dict() for e in a.elements]},

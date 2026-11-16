@@ -64,6 +64,10 @@ assume_name_for: [id_badge, parcel_mail, ticket, medicine]
 # (clip_agree가 비어 있으면 = CLIP을 안 돌렸으면 예전처럼 인정)
 evidence_required_for: [id_document, payment_card, id_badge, medicine, ticket, parcel_mail]
 
+# 이 클래스에서 나온 전화번호는 신원이 아니라 위치 단서(neighborhood_clue "phone:번호")
+# (간판·정류장·주소판의 전화는 가게·장소 번호. 한 요소의 동네 단서는 하나만 셈)
+phone_as_location_for: [shop_sign, transit_sign, address_sign, apt_unit]
+
 # 글자 패턴 보조 설정
 patterns:
   # 영어 이름은 "Name:" 처럼 콜론이 있을 때만, 그리고 이 단어들은 이름이 아님 (대소문자 무시)
@@ -73,6 +77,9 @@ patterns:
   # 표지판 자유 글자에서 이 단어들을 뺀 뒤 한글이 2글자 미만이면 동네 단서가 아님 (안내·경고 문구)
   generic_sign_words: ["주의", "조심", "금지", "금연", "안내", "위험", "비상구", "출구", "입구", "화장실", "발빠짐",
                        "영업시간", "할인", "세일", "이벤트", "감사합니다", "환영합니다", "OPEN", "CLOSE"]
+  # 예약번호가 아닌 6자 단어 (키워드 뒤 20자 안 첫 토큰만 보고, 바로 뒤에 '/'가 붙은 이름 표기도 제외)
+  booking_stopwords: ["TICKET", "BOARDING", "PASS", "FLIGHT", "GATE", "SEAT", "CLASS", "NAME",
+                      "NUMBER", "ETKT", "BAGGAGE"]
 
 # 점수 구간 (게이지 색)
 bands:
@@ -180,7 +187,7 @@ clip:
   # 같은 그룹 안에서만 CLIP 1등 클래스로 바꿈
   reclass_groups:
     card: [id_badge, id_document, payment_card]
-    sign: [address_sign, shop_sign, transit_sign, apt_unit]
+    sign: [address_sign, shop_sign, transit_sign, apt_unit, license_plate]   # 번호판을 apt_unit·address_sign으로 잡는 경우가 많음
   class_texts:
     address_sign:     ["a photo of a blue street address sign on a building", "a photo of a building number plate"]
     apt_unit:         ["a photo of an apartment building number painted on a wall", "a photo of a door number plate", "a photo of a mailbox with unit numbers"]

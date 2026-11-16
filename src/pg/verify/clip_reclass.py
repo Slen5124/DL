@@ -130,6 +130,7 @@ class ClipReclassStage:
         rejected_ids: set[int] = set()
         rejected: list[dict] = []
         changed = pending = 0
+        reclassified: dict[int, list[str]] = {}
         for e, row in zip(targets, logits):
             probs = label_probs(row, labels)
             d = decide(e.cls, probs, cfg)
@@ -142,10 +143,12 @@ class ClipReclassStage:
                 continue
             if d.new_cls != e.cls:
                 changed += 1
+                reclassified[e.id] = [e.cls, d.new_cls]       # analysis.json run.reclassified (원래→바뀐)
                 e.cls = d.new_cls
             pending += d.pending
 
         self.extras["rejected"] = rejected
+        self.extras["reclassified"] = reclassified
         self.extras["note"] = f"clip 제외 {len(rejected)} 재분류 {changed} 보류 {pending}"
         return [e for e in elements if e.id not in rejected_ids]
 
