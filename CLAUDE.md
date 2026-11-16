@@ -68,8 +68,11 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
 
 ## 코드 상태
 - 1단계 완료(테스트 26개 통과): schema, config, preprocess, patterns, info, score, pipeline(요소 JSON → 점수), prep_gallery
-- 다음 2단계: 탐지 모듈(G-DINO tiny via transformers, QR, YuNet, CLIP 장면), OCR·CLIP 재분류, 마스크 규칙,
-  자동 정답 COCO 내보내기, 갤러리 얼굴 블러 → `pipeline.analyze_image`에 Stage로 연결
+- 2단계 코드 작성(PC 가짜 모델 테스트 통과, 파드 실행 확인 전): detect/(gdino·qr·face·scene), verify/(clip_reclass·ocr),
+  mask, models(lazy 로더), pipeline.run_stages·build_stages, `python -m pg.analyze` CLI, scripts/smoke_pod.sh
+  - 순서: gdino → qr → face → scene → clip_reclass → ocr → mask → 점수. 좌표·마스크는 작업 사본 기준(analysis.json의 image.scale)
+  - window_view는 창문 영역을 몰라 기본 keep(점수에만 반영)
+- 2단계 남은 것: 자동 정답 COCO 내보내기, 갤러리 얼굴 블러
 - 이후: 3단계 처리·검사, 4단계 Gradio, 5단계 LoRA, 6단계 증류, 7단계 평가
 
 ## 자주 쓰는 명령
@@ -77,5 +80,7 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
 bash setup.sh                       # 서버 환경 + 가중치 준비 (재시작 후에도 이것만)
 pytest                              # 규칙 부분 테스트
 python -m pg.pipeline --elements examples/delivery_photo.json
+python -m pg.analyze --dir 사진폴더            # 사진 → 탐지·OCR·마스크·점수 (결과 outputs/analyze_*, 요약 outputs/run_log.txt)
+bash scripts/smoke_pod.sh 사진폴더             # 파드 빠른 확인 + PaddleOCR 캐시 위치 확인
 python scripts/prep_gallery.py --raw raw --clean clean --meta meta
 ```

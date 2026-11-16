@@ -70,7 +70,12 @@ def find_rrn(text: str) -> list[PatternHit]:
     return hits
 
 
-_PLATE = re.compile(r"(?<!\d)(\d{2,3})\s?([가-힣])\s?(\d{4})(?!\d)")
+# 번호판 가운데 글자는 실제로 쓰이는 글자만 (아무 한글이나 허용하면 "101동 1203호"가 번호판으로 잡힘)
+PLATE_CHARS = (
+    "가나다라마거너더러머버서어저고노도로모보소오조구누두루무부수우주"
+    "아바사자배하허호육해공국합"
+)
+_PLATE = re.compile(rf"(?<!\d)(\d{{2,3}})\s?([{PLATE_CHARS}])\s?(\d{{4}})(?!\d)")
 
 
 def find_plate(text: str) -> list[PatternHit]:

@@ -88,7 +88,9 @@ actions:
     medicine: blur
     qr_code: fake_qr
     face: blur
-    window_view: replace
+    # 창밖 풍경은 지금 '사진 전체' 판정만 있고 창문 영역을 모름 → 처리하면 사진 전체가 바뀜.
+    # 창문 영역 분할이 생기기 전까지는 점수에만 반영하고 기본은 그대로 둔다.
+    window_view: keep
   allowed:
     address_sign: [keep, erase, blur]
     apt_unit: [keep, erase, blur]
@@ -106,4 +108,99 @@ actions:
     medicine: [keep, erase, blur]
     qr_code: [keep, fake_qr, blur]
     face: [keep, blur]
-    window_view: [keep, replace, blur]
+    window_view: [keep, blur]      # replace는 창문 영역 분할 후에 다시 허용
+
+# ---------------------------------------------------------------------------
+# 2단계 모듈 설정 (탐지·검증·마스크). 모델 경로가 상대경로면 프로젝트 폴더 기준.
+# ---------------------------------------------------------------------------
+
+# 모듈별 켜기·끄기 (실행 순서: gdino → qr → face → scene → clip_reclass → ocr → mask)
+modules:
+  gdino: true
+  qr: true
+  face: true
+  scene: true
+  clip_reclass: true
+  ocr: true
+  mask: true
+
+gdino:
+  model: IDEA-Research/grounding-dino-tiny
+  text_threshold: 0.25     # 문구 매칭 기준 (상자 기준은 classes의 det_threshold 중 최솟값을 모델에 주고, 클래스별로 다시 거름)
+  prompts_per_pass: 10     # 프롬프트를 몇 개씩 나눠 넣을지 (0 = 한 번에 전부). 많이 넣으면 tiny 모델 정확도가 떨어짐
+  nms_iou: 0.5             # 같은 클래스끼리 겹침 제거
+  cross_class_iou: 0.8     # 클래스가 달라도 거의 같은 상자면 확신도 높은 쪽만 남김
+  sahi:
+    enabled: false         # 작은 글자 표지판용 타일 탐지 (느려짐)
+    tile: 1024
+    overlap: 0.2
+
+qr:
+  use_pyzbar: true         # 바코드 + OpenCV가 못 읽는 QR 해독 (시스템 libzbar0 필요)
+  merge_iou: 0.5           # OpenCV·pyzbar 결과가 이만큼 겹치면 같은 코드
+
+face:
+  model: models/yunet.onnx # 기준값은 classes.face.det_threshold
+  nms: 0.3
+  top_k: 50
+
+clip:
+  model: openai/clip-vit-base-patch16
+  crop_margin: 0.05        # 재분류용으로 자를 때 상자 여유
+  # '기타' 제외 조건: 기타 확률이 reject_threshold 이상이고 2등보다 reject_margin 이상 높을 때만.
+  # 애매하면 남겨서 OCR까지 진행 (놓치는 것보다 한 번 더 보는 게 낫다)
+  reject_threshold: 0.6
+  reject_margin: 0.15
+  # 같은 그룹 안에서만 CLIP 1등 클래스로 바꿈
+  reclass_groups:
+    card: [id_badge, id_document, payment_card]
+    sign: [address_sign, shop_sign, transit_sign, apt_unit]
+  class_texts:
+    address_sign:     ["a photo of a blue street address sign on a building", "a photo of a building number plate"]
+    apt_unit:         ["a photo of an apartment building number painted on a wall", "a photo of a door number plate", "a photo of a mailbox with unit numbers"]
+    shop_sign:        ["a photo of a shop signboard", "a photo of a storefront sign with a store name"]
+    license_plate:    ["a photo of a car license plate"]
+    transit_sign:     ["a photo of a bus stop sign", "a photo of a subway station name sign"]
+    parcel_mail:      ["a photo of a shipping label on a parcel", "a photo of an envelope with an address"]
+    delivery_sticker: ["a photo of a food delivery receipt sticker on a package"]
+    receipt:          ["a photo of a paper receipt"]
+    id_badge:         ["a photo of a business card", "a photo of an employee ID badge", "a photo of a student ID card"]
+    id_document:      ["a photo of an identity card", "a photo of a passport", "a photo of a driver's license"]
+    payment_card:     ["a photo of a credit card"]
+    ticket:           ["a photo of a boarding pass", "a photo of a printed ticket"]
+    screen:           ["a photo of a smartphone screen", "a photo of a computer monitor showing text"]
+    medicine:         ["a photo of a pharmacy medicine bag", "a photo of a prescription paper"]
+  other_texts:
+    - "a photo of a poster"
+    - "a photo of a framed picture on a wall"
+    - "a photo of text on a TV screen"
+    - "a photo of a book cover"
+    - "a photo of product packaging with printed text"
+    - "a photo of a magazine page"
+  # 창밖 풍경 (사진 전체). window_texts 확률 합이 scene_threshold 이상이면 window_view 요소 추가
+  scene_threshold: 0.5
+  window_texts:
+    - "a view of a city through a window"
+    - "a view of apartment buildings from a high window"
+    - "a city skyline with a famous landmark"
+    - "a view of a river and bridges from a tall building"
+  scene_other_texts:
+    - "an indoor room"
+    - "a close-up photo of food on a table"
+    - "a selfie of a person"
+    - "a photo of objects on a desk"
+    - "a street-level photo outdoors"
+
+ocr:
+  lang: korean
+  margin: 0.10             # 글자 위험물 상자를 이만큼 넓혀서 자름
+  min_short_side: 48       # 자른 글자 영역의 짧은 변이 이보다 작으면 확대
+  max_upscale: 4.0
+  cache_dir: paddle_cache  # PaddleX 모델 캐시 (파드 홈 ~/.paddlex 대신 프로젝트 폴더 안)
+
+# 마스크 넓히기 (작업 사본 기준 픽셀)
+mask:
+  dilate:
+    text: 6
+    bbox: 4
+    ellipse: 4

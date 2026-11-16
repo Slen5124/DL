@@ -11,3 +11,4 @@ hf_cache/
 models/
 .venv/
 *.egg-info/
+paddle_cache/

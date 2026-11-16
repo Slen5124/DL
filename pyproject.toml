@@ -14,7 +14,7 @@ models = [
   "diffusers>=0.27",
   "safetensors",
   "huggingface_hub>=0.23",
-  "opencv-python-headless",
+  "opencv-contrib-python==4.10.0.84",
   "pyzbar",
   "qrcode",
   "paddlepaddle",

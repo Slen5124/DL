@@ -8,15 +8,29 @@ cd "$(dirname "$0")"
 # NVIDIA 공식 이미지(nvcr.io/nvidia/pytorch)는 pip 설치 버전을 고정하는 설정(PIP_CONSTRAINT)이 걸려 있어
 # 우리 가상환경에 다른 PyTorch를 설치할 때 충돌한다. 이 스크립트 안에서만 해제한다.
 unset PIP_CONSTRAINT || true
+# NVIDIA 이미지의 pypi.ngc.nvidia.com 보조 서버가 파드에서 접속 안 돼 pip가 재시도하며 멈추는 문제 방지. 스크립트 안에서만 적용.
+export PIP_CONFIG_FILE=/dev/null
+unset PIP_EXTRA_INDEX_URL PIP_INDEX_URL || true
 
 export HF_HOME="${HF_HOME:-$PWD/hf_cache}"
 echo "[1/6] 가중치 캐시 위치: $HF_HOME"
 
-echo "[2/6] 시스템 패키지 (QR 해독용 zbar)"
-if ! ldconfig -p 2>/dev/null | grep -q libzbar; then
+echo "[2/6] 시스템 패키지 (QR 해독용 zbar, OpenCV용 libGL·glib)"
+# 라이브러리 파일 이름 → apt 패키지. 이미 있으면 건너뜀
+NEED_APT=""
+for pair in "libzbar.so.0:libzbar0" "libGL.so.1:libgl1" "libglib-2.0.so.0:libglib2.0-0"; do
+  lib="${pair%%:*}"; pkg="${pair##*:}"
+  ldconfig -p 2>/dev/null | grep -q "$lib" || NEED_APT="$NEED_APT $pkg"
+done
+if [ -n "$NEED_APT" ]; then
   if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -qq && apt-get install -y -qq libzbar0 >/dev/null || echo "  (zbar 설치 실패: QR 해독만 안 됨, 나머지는 진행)"
+    echo "  설치:$NEED_APT"
+    apt-get update -qq && apt-get install -y -qq $NEED_APT >/dev/null || echo "  (설치 실패:$NEED_APT — 위 메시지 확인, 나머지는 진행)"
+  else
+    echo "  apt-get 없음. 직접 설치 필요:$NEED_APT"
   fi
+else
+  echo "  이미 있음"
 fi
 
 echo "[3/6] 파이썬 환경"
@@ -47,6 +61,18 @@ python -m pip install -q torch==2.6.0 torchvision==0.21.0 --index-url https://do
 
 echo "[5/6] 프로젝트 + 모델 패키지"
 python -m pip install -q -e ".[dev,heic,models]"
+
+# PaddleOCR 3.x는 paddlex의 OCR 구성요소가 따로 필요. 설치된 paddlex와 같은 버전으로 맞춘다
+PDX_VER=$(python -c "import importlib.metadata as m; print(m.version('paddlex'))")
+echo "  paddlex[ocr-core]==$PDX_VER"
+python -m pip install -q "paddlex[ocr-core]==$PDX_VER"
+
+# PaddleX가 opencv-contrib-python 4.10을 이름으로 검사하므로 이 버전으로 통일, libGL은 시스템 패키지로 해결
+echo "  OpenCV 통일 (opencv-contrib-python==4.10.0.84)"
+python -m pip uninstall -y -q opencv-python opencv-python-headless opencv-contrib-python-headless || true
+# 다른 OpenCV를 지울 때 같은 cv2 폴더가 함께 지워지므로 강제로 다시 설치
+python -m pip install -q --force-reinstall --no-deps opencv-contrib-python==4.10.0.84
+python -c "import cv2; assert hasattr(cv2, 'FaceDetectorYN'); print('  cv2', cv2.__version__, 'OK')"
 
 echo "[6/6] 가중치 미리 받기"
 if [ "${SKIP_SD:-0}" = "1" ]; then

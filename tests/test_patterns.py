@@ -33,6 +33,17 @@ def test_plate():
     assert ("vehicle_plate", "12가3456") in types("12가 3456")
 
 
+def test_plate_valid_chars():
+    assert ("vehicle_plate", "123허4567") in types("123허 4567")
+    assert ("vehicle_plate", "12가3456") in types("12가 3456")
+
+
+def test_apt_unit_is_not_plate():
+    hits = types("101동 1203호")
+    assert not any(t == "vehicle_plate" for t, _ in hits)
+    assert any(t == "apt_unit" for t, _ in hits)
+
+
 def test_road_address():
     assert ("road_address", "망원로 12") in types("서울 마포구 망원로 12")
     assert ("road_address", "월드컵북로4길 21-3") in types("월드컵북로4길 21-3")
