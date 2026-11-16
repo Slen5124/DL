@@ -62,7 +62,7 @@ assume_name_for: [id_badge, parcel_mail, ticket, medicine]
 # 신원 클래스 증거 요구: 이 클래스들은 CLIP이 동의(clip_agree=true)하지 않으면
 # 클래스만으로 생기는 정보(critical_id, affiliation, 가정된 이름)를 인정하지 않고 OCR 패턴으로 확인된 정보만 인정.
 # (clip_agree가 비어 있으면 = CLIP을 안 돌렸으면 예전처럼 인정)
-evidence_required_for: [id_document, payment_card, id_badge, medicine, ticket]
+evidence_required_for: [id_document, payment_card, id_badge, medicine, ticket, parcel_mail]
 
 # 글자 패턴 보조 설정
 patterns:
@@ -219,8 +219,9 @@ ocr:
   max_upscale: 4.0
   max_long_side: 1280      # 자른 영역의 긴 변이 이보다 크면 줄여서 넣음 (속도)
   det_model: PP-OCRv5_mobile_det   # 글자 위치 찾기 모델 (server보다 훨씬 빠름)
-  rec_model: null          # 글자 읽기 모델. null = lang(korean)에 맞는 기본 모델
-  cpu_threads: null        # null = os.cpu_count()
+  rec_model: korean_PP-OCRv5_mobile_rec   # 글자 읽기 모델. 항상 명시 (det_model을 지정하면 lang이 무시되고 중국어 모델이 쓰임)
+  cpu_threads: null        # null = 실제 배정된 CPU 수(cgroup 쿼터) → max_threads로 제한
+  max_threads: 8           # 자동일 때 상한 (스레드가 많으면 서로 다퉈서 오히려 느려짐)
   cache_dir: paddle_cache  # PaddleX 모델 캐시 (파드 홈 ~/.paddlex 대신 프로젝트 폴더 안)
 
 # 마스크 넓히기 (작업 사본 기준 픽셀)

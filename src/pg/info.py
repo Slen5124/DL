@@ -43,6 +43,12 @@ def hangul_count(text: str) -> int:
     return len(re.findall(r"[가-힣]", text))
 
 
+def looks_like_unit(text: str) -> bool:
+    """동·호수 글자 대체 규칙: 숫자 3자리 이상 연속, 또는 '동'·'호'·'층' 글자가 있을 때만.
+    ("Name Room No", 지하철 문 번호 "1-1" 같은 글자는 제외)"""
+    return bool(re.search(r"\d{3,}", text) or re.search(r"[동호층]", text))
+
+
 def name_stopwords(cfg: dict[str, Any]):
     return (cfg.get("patterns", {}) or {}).get("en_name_stopwords")
 
@@ -103,8 +109,7 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
         clue = e.ocr_text.split()[0] if e.cls == "receipt" else e.ocr_text
         if hangul_count(clue) >= 2:
             out.append(("neighborhood_clue", "text:" + _compact(clue), text_conf))
-    if readable and e.cls == "apt_unit" and "unit_number" not in found_types and re.search(r"\d", e.ocr_text):
-        # 동·호수는 거의 항상 숫자가 있음 ("Name Room No" 같은 글자는 제외)
+    if readable and e.cls == "apt_unit" and "unit_number" not in found_types and looks_like_unit(e.ocr_text):
         out.append(("unit_number", "text:" + _compact(e.ocr_text), text_conf))
     allowed = class_info_allowed(e, cfg)
     if e.cls == "id_document" and allowed:

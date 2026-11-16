@@ -216,12 +216,13 @@ def _append_log(log_path: Path, lines: list[str]) -> None:
 
 def run(images: list[Path], out_dir: Path, cfg: dict[str, Any], stages: Optional[list[Stage]] = None,
         log_path: Path = DEFAULT_LOG) -> list[dict[str, Any]]:
-    from pg.models import device_name
+    from pg.models import device_name, ocr_model_summary, thread_summary
     stages = build_stages(cfg) if stages is None else stages
     out_dir.mkdir(parents=True, exist_ok=True)
-    on = " ".join(enabled_modules(cfg))
-    _append_log(log_path, [f"== {datetime.now():%Y-%m-%d %H:%M} | {device_name()} | 모듈: {on} | "
-                           f"사진 {len(images)} | out: {out_dir} =="])
+    mods = enabled_modules(cfg)
+    ocr_info = f" | {ocr_model_summary(cfg.get('ocr'))}" if "ocr" in mods else ""
+    _append_log(log_path, [f"== {datetime.now():%Y-%m-%d %H:%M} | {device_name()} | {thread_summary(cfg.get('ocr'))}"
+                           f"{ocr_info} | 모듈: {' '.join(mods)} | 사진 {len(images)} | out: {out_dir} =="])
     used: set[str] = set()
     results = []
     for src in images:
@@ -234,6 +235,8 @@ def run(images: list[Path], out_dir: Path, cfg: dict[str, Any], stages: Optional
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
+    from pg.models import limit_threads
+    limit_threads()                     # 컨테이너에서 128 스레드로 뜨는 것 방지 (실제 배정 CPU 수로)
     ap = argparse.ArgumentParser(description="사진 → 위험 요소 탐지·검증·마스크·두 축 점수")
     ap.add_argument("--image", nargs="+", action="extend", default=[], help="사진 경로 (여러 개 가능)")
     ap.add_argument("--dir", action="append", default=[], help="사진 폴더 (하위 폴더는 안 봄)")

@@ -34,6 +34,83 @@ def device_name() -> str:
     return "cpu"
 
 
+# ---------------- CPU 수·스레드 ----------------
+
+def _affinity_count() -> int:
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:                       # Windows·macOS
+        return os.cpu_count() or 1
+
+
+def _cgroup_quota(root: Path) -> int | None:
+    """cgroup CPU 쿼터 (올림). 없거나 무제한이면 None. v2: cpu.max, v1: cpu.cfs_quota_us / cpu.cfs_period_us."""
+    import math
+    try:
+        f = root / "cpu.max"
+        if f.exists():
+            quota, period = f.read_text().split()[:2]
+            if quota != "max" and int(period) > 0:
+                return max(1, math.ceil(int(quota) / int(period)))
+            return None
+        for d in (root / "cpu", root / "cpu,cpuacct", root):
+            q, pr = d / "cpu.cfs_quota_us", d / "cpu.cfs_period_us"
+            if q.exists() and pr.exists():
+                quota, period = int(q.read_text().strip()), int(pr.read_text().strip())
+                if quota > 0 and period > 0:
+                    return max(1, math.ceil(quota / period))
+                return None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def available_cpus(cgroup_root: str | Path = "/sys/fs/cgroup") -> int:
+    """실제로 쓸 수 있는 CPU 수. 컨테이너는 nproc·os.cpu_count()가 호스트 전체(예: 128)를 보여주므로
+    cgroup 쿼터(예: 800000/100000 = 8)가 있으면 그 값, 없으면 sched_getaffinity 개수. 최소 1."""
+    aff = max(1, _affinity_count())
+    q = _cgroup_quota(Path(cgroup_root))
+    return max(1, min(q, aff)) if q else aff
+
+
+def ocr_threads(o: dict | None = None) -> int:
+    """PaddleOCR 스레드 수: cpu_threads가 있으면 그 값, 없으면 available_cpus()를 max_threads로 제한."""
+    o = o or {}
+    if o.get("cpu_threads"):
+        return max(1, int(o["cpu_threads"]))
+    return max(1, min(available_cpus(), int(o.get("max_threads") or 8)))
+
+
+THREAD_ENV = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+
+
+def limit_threads() -> int:
+    """다른 라이브러리가 호스트 CPU 수(128)만큼 스레드를 띄우지 않게 제한. 이미 정해진 환경변수는 존중.
+    돌려주는 값: 적용한 스레드 수."""
+    n = available_cpus()
+    for k in THREAD_ENV:
+        os.environ.setdefault(k, str(n))
+    n = int(os.environ["OMP_NUM_THREADS"])
+    try:
+        import torch
+        torch.set_num_threads(n)
+    except ImportError:
+        pass
+    return n
+
+
+def thread_summary(o: dict | None = None) -> str:
+    """run_log 시작 줄용: 감지한 CPU 수와 실제 스레드 수."""
+    torch_n = "-"
+    try:
+        import torch
+        torch_n = str(torch.get_num_threads())
+    except ImportError:
+        pass
+    return (f"CPU {available_cpus()} (omp {os.environ.get('OMP_NUM_THREADS', '-')}, torch {torch_n}, "
+            f"ocr {ocr_threads(o)})")
+
+
 # ---------------- Grounding DINO ----------------
 
 def get_gdino(model_id: str):
@@ -131,13 +208,17 @@ def paddle_options(o: dict | None = None) -> dict[str, Any]:
         use_doc_orientation_classify=False,
         use_doc_unwarping=False,
         use_textline_orientation=False,
-        cpu_threads=int(o.get("cpu_threads") or os.cpu_count() or 1),
+        cpu_threads=ocr_threads(o),
+        # 검출 모델을 지정하면 lang이 무시되고 중국어 인식 모델이 쓰이므로 인식 모델도 항상 명시
+        text_detection_model_name=o.get("det_model") or "PP-OCRv5_mobile_det",
+        text_recognition_model_name=o.get("rec_model") or "korean_PP-OCRv5_mobile_rec",
     )
-    if o.get("det_model"):
-        kw["text_detection_model_name"] = o["det_model"]
-    if o.get("rec_model"):
-        kw["text_recognition_model_name"] = o["rec_model"]
     return kw
+
+
+def ocr_model_summary(o: dict | None = None) -> str:
+    kw = paddle_options(o)
+    return f"OCR det={kw['text_detection_model_name']} rec={kw['text_recognition_model_name']}"
 
 
 def get_paddle_ocr(o: dict | None = None):

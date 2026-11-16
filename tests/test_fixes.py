@@ -12,7 +12,8 @@ from pg.config import load_config
 from pg.detect.boxes import containment, remove_contained
 from pg.detect.gdino import Det, merge_detections
 from pg.info import build_info_items, element_info
-from pg.models import paddle_options
+from pg import models
+from pg.models import available_cpus, ocr_model_summary, paddle_options
 from pg.schema import Element
 from pg.score import analyze
 from pg.verify.clip_reclass import ClipConfirmStage
@@ -37,7 +38,8 @@ def info_types(elements):
 def test_identity_thresholds_raised():
     for c in ["id_document", "payment_card", "id_badge", "medicine", "ticket"]:
         assert CFG["classes"][c]["det_threshold"] == pytest.approx(0.40)
-    assert set(CFG["evidence_required_for"]) == {"id_document", "payment_card", "id_badge", "medicine", "ticket"}
+    assert set(CFG["evidence_required_for"]) == {"id_document", "payment_card", "id_badge", "medicine", "ticket",
+                                                 "parcel_mail"}
 
 
 def test_id_document_needs_clip_agreement():
@@ -53,8 +55,20 @@ def test_medicine_without_agreement_no_assumed_name_but_ocr_pattern_ok():
     # OCR 패턴으로 확인된 이름은 인정
     assert "name" in info_types([el(1, "medicine", "성명: 홍길동", clip_agree=False)])
     assert "affiliation" not in info_types([el(1, "id_badge", clip_agree=False)])
-    # 증거 요구 대상이 아닌 클래스(parcel_mail)는 그대로 가정된 이름
-    assert "name" in info_types([el(1, "parcel_mail", clip_agree=False)])
+    # 증거 요구 대상이 아닌 클래스(shop_sign 등)는 클래스 정보 자체가 없음 → 영향 없음
+    assert "name" not in info_types([el(1, "shop_sign", "행복약국", clip_agree=False)])
+
+
+def test_parcel_mail_needs_clip_agreement():
+    # 003 사례: CLIP이 id_badge로 본 parcel_mail → 가정된 이름 없음
+    assert "parcel_mail" in CFG["evidence_required_for"]
+    assert "name" not in info_types([el(1, "parcel_mail", clip_agree=False)])
+    assert analyze([el(1, "parcel_mail", clip_agree=False)], CFG).scores["identity"].score == 0
+    # OCR 이름 패턴이 있으면 인정
+    assert "name" in info_types([el(1, "parcel_mail", "받는분 김민수", clip_agree=False)])
+    # 동의했거나 CLIP을 안 돌렸으면 예전처럼 가정된 이름
+    assert "name" in info_types([el(1, "parcel_mail", clip_agree=True)])
+    assert "name" in info_types([el(1, "parcel_mail")])
 
 
 # ---------------- 동네 단서·동호수 ----------------
@@ -75,9 +89,17 @@ def test_korean_sign_and_english_with_pattern():
     assert element_info(el(1, "receipt", "STARBUCKS 망원점 4,500"), CFG) == []
 
 
-def test_apt_unit_text_needs_digit():
-    assert element_info(el(1, "apt_unit", "Name Room No"), CFG) == []
-    assert ("unit_number" in {t for t, _, _ in element_info(el(1, "apt_unit", "B 302"), CFG)})
+def test_apt_unit_text_rule():
+    def unit(text):
+        return "unit_number" in {t for t, _, _ in element_info(el(1, "apt_unit", text), CFG)}
+    assert not unit("Name Room No")
+    assert not unit("1-1")                 # 003 사례: 지하철 문 번호
+    assert not unit("12")
+    assert unit("1203")
+    assert unit("B 302")
+    assert unit("3층")
+    assert unit("101동")
+    assert unit("호")
 
 
 # ---------------- 포함 관계 ----------------
@@ -155,9 +177,64 @@ def test_paddle_options_speed_settings():
     kw = paddle_options(CFG["ocr"])
     assert kw["text_detection_model_name"] == "PP-OCRv5_mobile_det"
     assert kw["enable_mkldnn"] is False and kw["lang"] == "korean"
-    assert kw["cpu_threads"] >= 1 and "text_recognition_model_name" not in kw
+    assert 1 <= kw["cpu_threads"] <= CFG["ocr"]["max_threads"]
     o = dict(CFG["ocr"], cpu_threads=3)
     assert paddle_options(o)["cpu_threads"] == 3
+
+
+def test_korean_rec_model_always_passed():
+    # det_model을 지정하면 lang이 무시되므로 인식 모델을 항상 명시해야 함 (파드에서 중국어 모델이 쓰였던 문제)
+    assert CFG["ocr"]["rec_model"] == "korean_PP-OCRv5_mobile_rec"
+    assert paddle_options(CFG["ocr"])["text_recognition_model_name"] == "korean_PP-OCRv5_mobile_rec"
+    o = dict(CFG["ocr"], rec_model=None)
+    assert paddle_options(o)["text_recognition_model_name"] == "korean_PP-OCRv5_mobile_rec"
+    assert ocr_model_summary(CFG["ocr"]) == "OCR det=PP-OCRv5_mobile_det rec=korean_PP-OCRv5_mobile_rec"
+
+
+# ---------------- CPU 수 (cgroup) ----------------
+
+@pytest.fixture
+def affinity128(monkeypatch):
+    monkeypatch.setattr(models, "_affinity_count", lambda: 128)
+
+
+def test_available_cpus_cgroup_v2(tmp_path, affinity128):
+    (tmp_path / "cpu.max").write_text("800000 100000\n")
+    assert available_cpus(tmp_path) == 8
+    (tmp_path / "cpu.max").write_text("150000 100000\n")          # 1.5개 → 올림
+    assert available_cpus(tmp_path) == 2
+    (tmp_path / "cpu.max").write_text("max 100000\n")             # 무제한 → affinity
+    assert available_cpus(tmp_path) == 128
+
+
+def test_available_cpus_cgroup_v1_and_none(tmp_path, affinity128):
+    d = tmp_path / "cpu"
+    d.mkdir()
+    (d / "cpu.cfs_quota_us").write_text("400000\n")
+    (d / "cpu.cfs_period_us").write_text("100000\n")
+    assert available_cpus(tmp_path) == 4
+    (d / "cpu.cfs_quota_us").write_text("-1\n")
+    assert available_cpus(tmp_path) == 128
+    assert available_cpus(tmp_path / "없음") == 128                 # cgroup 파일 없음
+
+
+def test_ocr_threads_capped(monkeypatch):
+    monkeypatch.setattr(models, "available_cpus", lambda *a, **k: 32)
+    assert models.ocr_threads({"max_threads": 8}) == 8
+    assert models.ocr_threads({"max_threads": 8, "cpu_threads": 12}) == 12   # 직접 지정하면 그 값
+    monkeypatch.setattr(models, "available_cpus", lambda *a, **k: 4)
+    assert models.ocr_threads({"max_threads": 8}) == 4
+
+
+def test_limit_threads_setdefault(monkeypatch):
+    monkeypatch.setattr(models, "available_cpus", lambda *a, **k: 8)
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.setenv("MKL_NUM_THREADS", "2")                      # 이미 정해진 값은 그대로
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    assert models.limit_threads() == 8
+    import os
+    assert os.environ["OMP_NUM_THREADS"] == "8" and os.environ["MKL_NUM_THREADS"] == "2"
+    assert os.environ["OPENBLAS_NUM_THREADS"] == "8"
 
 
 # ---------------- summarize ----------------

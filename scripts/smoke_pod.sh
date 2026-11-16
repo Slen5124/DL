@@ -14,6 +14,14 @@ fi
 export HF_HOME="${HF_HOME:-$PWD/hf_cache}"
 mkdir -p outputs
 
+# 컨테이너는 nproc가 호스트 전체(128)를 보여주지만 실제 배정은 cgroup 쿼터만큼(예: 8).
+# 라이브러리들이 128 스레드로 떠서 서로 다투지 않게, 파이썬 시작 전에 제한한다 (이미 정해져 있으면 그대로).
+CPUS=$(python -c "from pg.models import available_cpus; print(available_cpus())" 2>/dev/null || echo 8)
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$CPUS}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$CPUS}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$CPUS}"
+echo "CPU 배정 $CPUS개 (nproc $(nproc)) → 스레드 $OMP_NUM_THREADS"
+
 ARGS=()
 if [ -f outputs/ocr_test.png ]; then
   ARGS+=(--image outputs/ocr_test.png)
