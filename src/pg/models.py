@@ -122,20 +122,34 @@ def yunet_detect(model_path: str | Path, bgr: np.ndarray, score_th: float, nms: 
 
 # ---------------- PaddleOCR 3.x ----------------
 
-def get_paddle_ocr(lang: str = "korean", cache_dir: str | Path = "paddle_cache"):
-    key = ("paddleocr", lang)
+def paddle_options(o: dict | None = None) -> dict[str, Any]:
+    """config ocr → PaddleOCR 인자 (파드에서 검증된 설정 + 속도 설정)."""
+    o = o or {}
+    kw: dict[str, Any] = dict(
+        lang=o.get("lang", "korean"),
+        enable_mkldnn=False,                  # CPU oneDNN 버그 회피 (파드에서 확인)
+        use_doc_orientation_classify=False,
+        use_doc_unwarping=False,
+        use_textline_orientation=False,
+        cpu_threads=int(o.get("cpu_threads") or os.cpu_count() or 1),
+    )
+    if o.get("det_model"):
+        kw["text_detection_model_name"] = o["det_model"]
+    if o.get("rec_model"):
+        kw["text_recognition_model_name"] = o["rec_model"]
+    return kw
+
+
+def get_paddle_ocr(o: dict | None = None):
+    o = o or {}
+    kw = paddle_options(o)
+    key = ("paddleocr", tuple(sorted(kw.items())))
     if key not in _CACHE:
         # import 전에 설정해야 먹힌다. 모델 캐시를 파드 홈(~/.paddlex)이 아니라 프로젝트 폴더 안에 둔다.
         os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(project_path(cache_dir)))
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(project_path(o.get("cache_dir", "paddle_cache"))))
         from paddleocr import PaddleOCR
-        _CACHE[key] = PaddleOCR(
-            lang=lang,
-            enable_mkldnn=False,                  # CPU oneDNN 버그 회피 (파드에서 확인)
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-        )
+        _CACHE[key] = PaddleOCR(**kw)
     return _CACHE[key]
 
 
@@ -157,12 +171,11 @@ def _res_dict(r) -> Any:
     return {}
 
 
-def paddle_ocr_batch(crops_rgb: Sequence[np.ndarray], lang: str = "korean",
-                     cache_dir: str | Path = "paddle_cache") -> list[list[tuple[list, str, float]]]:
+def paddle_ocr_batch(crops_rgb: Sequence[np.ndarray], o: dict | None = None) -> list[list[tuple[list, str, float]]]:
     """자른 이미지 여러 장을 predict 한 번에 → 사진마다 [(다각형, 글자, 확신도)]."""
     if len(crops_rgb) == 0:
         return []
-    ocr = get_paddle_ocr(lang, cache_dir)
+    ocr = get_paddle_ocr(o)
     bgrs = [np.ascontiguousarray(c[:, :, ::-1]) for c in crops_rgb]
     results = ocr.predict(bgrs)
     out = []

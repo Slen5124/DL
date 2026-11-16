@@ -44,6 +44,14 @@ def test_apt_unit_is_not_plate():
     assert any(t == "apt_unit" for t, _ in hits)
 
 
+def test_english_name_needs_colon_and_skips_stopwords():
+    assert not any(t == "name" for t, _ in types("Name Room No"))      # 안내문 칸 제목
+    assert ("name", "John Kim") in types("Name: John Kim")
+    assert not any(t == "name" for t, _ in types("Name: Room 302"))
+    assert ("name", "John") in types("Name: John Tel 010")              # 금지어 앞까지만
+    assert ("name", "홍길동") in types("받는분 홍길동")                    # 한글은 그대로
+
+
 def test_road_address():
     assert ("road_address", "망원로 12") in types("서울 마포구 망원로 12")
     assert ("road_address", "월드컵북로4길 21-3") in types("월드컵북로4길 21-3")

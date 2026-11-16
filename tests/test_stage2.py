@@ -19,7 +19,7 @@ from pg.detect.scene import SceneStage
 from pg.mask import MaskStage, dilate, element_mask
 from pg.schema import Element
 from pg.score import analyze
-from pg.verify.clip_reclass import ClipReclassStage, decide, label_probs, label_texts
+from pg.verify.clip_reclass import ClipConfirmStage, ClipReclassStage, decide, label_probs, label_texts
 from pg.verify.ocr import OcrStage, order_lines
 
 CFG = load_config()
@@ -109,27 +109,42 @@ def test_label_probs_uses_max_sentence():
 
 
 def test_other_rejected_only_when_clear():
-    assert decide("receipt", {"other": 0.8, "receipt": 0.2}, CFG)[0] is True
-    # 애매함: 기타 1등이지만 확률이 기준값 미만
-    assert decide("receipt", {"other": 0.5, "receipt": 0.3, "screen": 0.2}, CFG)[0] is False
+    assert decide("receipt", {"other": 0.8, "receipt": 0.2}, CFG).reject is True
+    # 애매함: 기타 1등이지만 확률이 기준값 미만 → 남기고 OCR 뒤 확인 (pending)
+    d = decide("receipt", {"other": 0.5, "receipt": 0.3, "screen": 0.2}, CFG)
+    assert (d.reject, d.pending, d.agree, d.top) == (False, True, False, "other")
     # 애매함: 기준값은 넘지만 2등과 차이가 작음
     cfg = copy.deepcopy(CFG)
     cfg["clip"]["reject_threshold"] = 0.4
-    rej, new_cls, top = decide("receipt", {"other": 0.5, "receipt": 0.45, "screen": 0.05}, cfg)
-    assert rej is False and new_cls == "receipt" and top == "other"
+    d = decide("receipt", {"other": 0.5, "receipt": 0.45, "screen": 0.05}, cfg)
+    assert d.reject is False and d.pending and d.new_cls == "receipt"
 
 
 def test_reclass_within_group_only():
-    # 카드류
-    assert decide("id_badge", {"payment_card": 0.7, "id_badge": 0.3}, CFG)[1] == "payment_card"
-    # 표지판류
-    assert decide("shop_sign", {"transit_sign": 0.6, "shop_sign": 0.4}, CFG)[1] == "transit_sign"
-    assert decide("apt_unit", {"address_sign": 0.6, "apt_unit": 0.4}, CFG)[1] == "address_sign"
-    # 다른 그룹 1등이면 그대로
-    rej, new_cls, top = decide("shop_sign", {"payment_card": 0.7, "shop_sign": 0.3}, CFG)
-    assert (rej, new_cls, top) == (False, "shop_sign", "payment_card")
-    # 그룹 없는 클래스는 그대로
-    assert decide("receipt", {"ticket": 0.9, "receipt": 0.1}, CFG)[1] == "receipt"
+    # 카드류·표지판류: 같은 그룹이면 1등으로, 동의(agree)
+    d = decide("id_badge", {"payment_card": 0.7, "id_badge": 0.3}, CFG)
+    assert (d.new_cls, d.agree) == ("payment_card", True)
+    assert decide("shop_sign", {"transit_sign": 0.6, "shop_sign": 0.4}, CFG).new_cls == "transit_sign"
+    assert decide("apt_unit", {"address_sign": 0.6, "apt_unit": 0.4}, CFG).new_cls == "address_sign"
+    # 같은 클래스 1등이면 동의
+    assert decide("receipt", {"receipt": 0.5, "ticket": 0.3, "screen": 0.2}, CFG).agree is True
+    # 다른 그룹 1등이지만 G-DINO 클래스가 상위 3위 안 → 유지, 동의 안 함
+    d = decide("shop_sign", {"payment_card": 0.7, "shop_sign": 0.3}, CFG)
+    assert (d.reject, d.new_cls, d.top, d.agree) == (False, "shop_sign", "payment_card", False)
+
+
+def test_cross_group_switch():
+    # medicine으로 잡힌 표지판: CLIP 1등 transit_sign 0.5 (≥0.45), medicine은 상위 3위 밖 → transit_sign
+    probs = {"transit_sign": 0.5, "ticket": 0.2, "shop_sign": 0.15, "medicine": 0.1, "other": 0.05}
+    d = decide("medicine", probs, CFG)
+    assert (d.new_cls, d.agree) == ("transit_sign", False)
+    # 1등 확률이 기준 미만이면 유지
+    probs = {"transit_sign": 0.4, "ticket": 0.25, "shop_sign": 0.2, "medicine": 0.1, "other": 0.05}
+    assert decide("medicine", probs, CFG).new_cls == "medicine"
+    # G-DINO 클래스가 3위 안이면 유지
+    probs = {"transit_sign": 0.5, "ticket": 0.2, "medicine": 0.15, "shop_sign": 0.1, "other": 0.05}
+    d = decide("medicine", probs, CFG)
+    assert (d.new_cls, d.agree) == ("medicine", False)
 
 
 def test_clip_stage_records_label_and_rejects(tmp_path):
@@ -141,8 +156,9 @@ def test_clip_stage_records_label_and_rejects(tmp_path):
     rows = [clip_row(CFG, {"transit_sign": 5.0}), clip_row(CFG, {"other": 6.0})]
     stage = ClipReclassStage(lambda crops, texts: np.stack(rows[:len(crops)]))
     out = stage(p, els, CFG)
-    assert [(e.id, e.cls, e.clip_label) for e in out] == [(1, "transit_sign", "transit_sign"), (3, "face", "")]
-    assert [r["id"] for r in stage.extras["rejected"]] == [2]
+    assert [(e.id, e.cls, e.clip_label, e.clip_agree) for e in out] == [
+        (1, "transit_sign", "transit_sign", True), (3, "face", "", None)]
+    assert [(r["id"], r["reason"]) for r in stage.extras["rejected"]] == [(2, "clip_other_sure")]
 
 
 # ---------------- OCR ----------------
@@ -251,18 +267,24 @@ def test_end_to_end_with_fakes(tmp_path):
 
     gdino = GDinoStage(fake_gdino([("shop sign", [20, 20, 200, 80], 0.6),
                                    ("business card", [220, 150, 330, 210], 0.55),
-                                   ("receipt", [50, 200, 150, 280], 0.5)]))
-    # CLIP 후보 순서 = 확신도 순 (shop, card, receipt)
+                                   ("receipt", [50, 200, 150, 280], 0.5),
+                                   ("ticket", [210, 90, 330, 140], 0.45),
+                                   ("storefront signboard", [160, 230, 340, 290], 0.42)]))
+    # CLIP 후보 순서 = 확신도 순 (shop, card, receipt, ticket, shop2)
+    # receipt: 확실한 기타 → OCR 전 제외 / ticket·shop2: 애매한 기타 → OCR 뒤 정보 유무로 판단
     rows = [clip_row(CFG, {"transit_sign": 5.0}), clip_row(CFG, {"payment_card": 5.0}),
-            clip_row(CFG, {"other": 6.0})]
+            clip_row(CFG, {"other": 6.0}), clip_row(CFG, {"other": 1.0, "ticket": 0.6}),
+            clip_row(CFG, {"other": 1.0, "shop_sign": 0.6})]
     clip = ClipReclassStage(lambda crops, texts: np.stack(rows[:len(crops)]))
     win = len(CFG["clip"]["window_texts"])
     scene = SceneStage(lambda imgs, texts: np.array([[5.0] * win + [0.0] * (len(texts) - win)]))
     face = FaceStage(lambda rgb, th, fcfg: [([340, 20, 380, 70], 0.95), ([0, 0, 5, 5], 0.2)])
     qr = QrStage(lambda rgb, q: ([{"box": [350, 230, 390, 270], "data": "hello", "kind": "QRCODE"}], []))
     ocr = OcrStage(lambda crops: [[([[5, 5], [100, 5], [100, 30], [5, 30]], "망원역 버스정류장", 0.95)],
-                                  [([[5, 5], [60, 5], [60, 20], [5, 20]], "010-1234-5678", 0.9)]][:len(crops)])
-    stages = [gdino, qr, face, Boom(), scene, clip, ocr, MaskStage()]
+                                  [([[5, 5], [60, 5], [60, 20], [5, 20]], "010-1234-5678", 0.9)],
+                                  [([[5, 5], [90, 5], [90, 20], [5, 20]], "This tree planted on Arbor Day", 0.95)],
+                                  [([[5, 5], [90, 5], [90, 20], [5, 20]], "행복약국", 0.95)]][:len(crops)])
+    stages = [gdino, qr, face, Boom(), scene, clip, ocr, ClipConfirmStage(clip), MaskStage()]
 
     out = tmp_path / "out"
     log = tmp_path / "run_log.txt"
@@ -276,7 +298,7 @@ def test_end_to_end_with_fakes(tmp_path):
 
     a = json.loads((d / "analysis.json").read_text(encoding="utf-8"))
     classes = sorted(e["class"] for e in a["elements"])
-    assert classes == ["face", "payment_card", "qr_code", "transit_sign", "window_view"]
+    assert classes == ["face", "payment_card", "qr_code", "shop_sign", "transit_sign", "window_view"]
     assert a["image"]["work_size"] == [400, 300] and a["image"]["original_size"] == [400, 300]
     assert a["image"]["scale"] == 1.0 and a["image"]["mask_space"] == "work"
     assert a["scores"]["location"]["score"] > 0 and a["scores"]["identity"]["score"] > 0
@@ -288,15 +310,21 @@ def test_end_to_end_with_fakes(tmp_path):
     assert by_cls["face"]["mask_type"] == "ellipse"
     assert by_cls["window_view"]["action"] == "keep"
     assert by_cls["qr_code"]["qr_data"] == "hello"
+    # 애매한 기타 + 한글 간판 → 남음 (동네 단서)
+    assert (by_cls["shop_sign"]["clip_label"], by_cls["shop_sign"]["clip_agree"]) == ("other", False)
+    assert by_cls["shop_sign"]["contribution"]["location"] > 0
+    assert by_cls["transit_sign"]["clip_agree"] is True
 
     rej = json.loads((d / "rejected.json").read_text(encoding="utf-8"))
-    assert [r["class"] for r in rej] == ["receipt"]
+    assert [(r["class"], r["reason"]) for r in rej] == [("receipt", "clip_other_sure"),
+                                                        ("ticket", "clip_other_no_info")]
+    assert "clip_top3" in rej[1]                             # OCR 뒤 제외도 CLIP 상위 3개 기록
 
     lines = log.read_text(encoding="utf-8").splitlines()
     assert lines[0].startswith("== ") and len(lines) == 2
-    assert "street |" in lines[1] and "요소 5 (제외 1)" in lines[1] and "boom" in lines[1]
+    assert "street |" in lines[1] and "요소 6 (제외 2)" in lines[1] and "boom" in lines[1]
     assert res[0]["scores"]["location"] > 0
 
     # elements.json은 pipeline --elements 로 다시 읽을 수 있어야 함
     from pg.schema import load_elements
-    assert len(load_elements(d / "elements.json")) == 5
+    assert len(load_elements(d / "elements.json")) == 6

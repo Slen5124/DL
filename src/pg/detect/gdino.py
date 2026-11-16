@@ -3,7 +3,8 @@
 - 프롬프트는 config classes.*.prompts를 소문자로 바꿔 " . "로 이어 넣는다 (prompts_per_pass개씩 나눠서).
 - 모델이 돌려준 문구를 그 회차의 프롬프트와 비교해 클래스로 매핑한다.
 - 모델에는 클래스 기준값 중 최솟값을 주고, 나온 뒤 클래스별 det_threshold로 다시 거른다.
-- 합치기: 클래스별 NMS → 클래스 무관 NMS(cross_class_iou, 거의 같은 상자면 확신도 높은 쪽만).
+- 합치기: 클래스별 NMS → 클래스 무관 NMS(cross_class_iou, 거의 같은 상자면 확신도 높은 쪽만)
+  → 포함 관계 제거(contain_ratio, contain_keep_pairs 조합은 둘 다 남김).
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from typing import Any, Callable, Optional
 
 from PIL import Image
 
-from pg.detect.boxes import clip_box, next_id, nms, round_box
+from pg.detect.boxes import clip_box, next_id, nms, remove_contained, round_box
 from pg.schema import GDINO_CLASSES, Element
 
 # (이미지, 프롬프트 문장, 상자 기준값, 문구 기준값) → [(문구, 상자, 확신도)]
@@ -93,13 +94,17 @@ def filter_by_threshold(dets: list[Det], cfg: dict[str, Any]) -> list[Det]:
     return [d for d in dets if d.score >= cfg["classes"].get(d.cls, {}).get("det_threshold", 0.0)]
 
 
-def merge_detections(dets: list[Det], class_iou: float, cross_iou: float) -> list[Det]:
-    """클래스별 NMS → 클래스 무관 NMS. 확신도 높은 순으로 돌려준다."""
+def merge_detections(dets: list[Det], class_iou: float, cross_iou: float,
+                     contain_ratio: Optional[float] = None, keep_pairs=()) -> list[Det]:
+    """클래스별 NMS → 클래스 무관 NMS → 포함 관계 제거(contain_ratio, keep_pairs 예외). 확신도 높은 순."""
     kept: list[Det] = []
     for cls in dict.fromkeys(d.cls for d in dets):
         group = [d for d in dets if d.cls == cls]
         kept += [group[i] for i in nms([d.box for d in group], [d.score for d in group], class_iou)]
     final = [kept[i] for i in nms([d.box for d in kept], [d.score for d in kept], cross_iou)]
+    if contain_ratio:
+        final = [final[i] for i in remove_contained([d.box for d in final], [d.score for d in final],
+                                                    [d.cls for d in final], contain_ratio, keep_pairs)]
     return sorted(final, key=lambda d: d.score, reverse=True)
 
 
@@ -149,7 +154,8 @@ class GDinoStage:
                     dets.append(Det(cls, b, float(score), phrase))
 
         raw = len(dets)
-        dets = merge_detections(filter_by_threshold(dets, cfg), g.get("nms_iou", 0.5), g.get("cross_class_iou", 0.8))
+        dets = merge_detections(filter_by_threshold(dets, cfg), g.get("nms_iou", 0.5), g.get("cross_class_iou", 0.8),
+                                g.get("contain_ratio"), g.get("contain_keep_pairs", []) or [])
         self.extras["note"] = f"gdino 후보 {raw}→{len(dets)}"
 
         out = list(elements)

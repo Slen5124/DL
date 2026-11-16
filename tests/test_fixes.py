@@ -1,0 +1,181 @@
+"""파드 smoke 결과로 고친 오탐·속도 규칙 테스트 (모델 없음)."""
+import copy
+import importlib.util
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from pg.config import load_config
+from pg.detect.boxes import containment, remove_contained
+from pg.detect.gdino import Det, merge_detections
+from pg.info import build_info_items, element_info
+from pg.models import paddle_options
+from pg.schema import Element
+from pg.score import analyze
+from pg.verify.clip_reclass import ClipConfirmStage
+from pg.verify.ocr import OcrStage, resize_factor
+
+CFG = load_config()
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def el(i, cls, text="", det=0.9, ocr=0.95, **kw):
+    kw.setdefault("bbox", [0, 0, 100, 50])
+    return Element(id=i, cls=cls, source="grounding_dino", det_conf=det, ocr_text=text, ocr_conf=ocr, **kw)
+
+
+def info_types(elements):
+    items, _ = build_info_items(elements, CFG)
+    return {i.type for i in items}
+
+
+# ---------------- 신원 클래스 증거 요구 ----------------
+
+def test_identity_thresholds_raised():
+    for c in ["id_document", "payment_card", "id_badge", "medicine", "ticket"]:
+        assert CFG["classes"][c]["det_threshold"] == pytest.approx(0.40)
+    assert set(CFG["evidence_required_for"]) == {"id_document", "payment_card", "id_badge", "medicine", "ticket"}
+
+
+def test_id_document_needs_clip_agreement():
+    assert "critical_id" not in info_types([el(1, "id_document", clip_agree=False)])
+    assert "critical_id" in info_types([el(1, "id_document", clip_agree=True)])
+    assert "critical_id" in info_types([el(1, "id_document")])           # None = CLIP 안 돌림 → 예전처럼
+
+
+def test_medicine_without_agreement_no_assumed_name_but_ocr_pattern_ok():
+    # 001 사례: CLIP이 동의 안 한 신원 클래스 → 가정된 이름 없음, 신원 0
+    a = analyze([el(1, "medicine", "Room service", clip_agree=False)], CFG)
+    assert a.scores["identity"].score == 0
+    # OCR 패턴으로 확인된 이름은 인정
+    assert "name" in info_types([el(1, "medicine", "성명: 홍길동", clip_agree=False)])
+    assert "affiliation" not in info_types([el(1, "id_badge", clip_agree=False)])
+    # 증거 요구 대상이 아닌 클래스(parcel_mail)는 그대로 가정된 이름
+    assert "name" in info_types([el(1, "parcel_mail", clip_agree=False)])
+
+
+# ---------------- 동네 단서·동호수 ----------------
+
+def test_english_only_sign_is_not_neighborhood_clue():
+    # 001 사례: 영어 기념판 문구
+    for cls in ["address_sign", "transit_sign", "shop_sign"]:
+        assert element_info(el(1, cls, "This tree planted on Arbor Day"), CFG) == []
+    assert analyze([el(1, "address_sign", "This tree planted on Arbor Day")], CFG).scores["location"].score == 0
+
+
+def test_korean_sign_and_english_with_pattern():
+    assert ("neighborhood_clue" in {t for t, _, _ in element_info(el(1, "shop_sign", "행복약국"), CFG)})
+    assert "neighborhood_clue" not in {t for t, _, _ in element_info(el(1, "shop_sign", "약 STORE"), CFG)}  # 한글 1자
+    # 영어 글자라도 패턴(주소)으로 확인되면 인정
+    assert "exact_address" in {t for t, _, _ in element_info(el(1, "address_sign", "This way 망원로 12"), CFG)}
+    # 영수증은 첫 단어(가게 이름) 기준
+    assert element_info(el(1, "receipt", "STARBUCKS 망원점 4,500"), CFG) == []
+
+
+def test_apt_unit_text_needs_digit():
+    assert element_info(el(1, "apt_unit", "Name Room No"), CFG) == []
+    assert ("unit_number" in {t for t, _, _ in element_info(el(1, "apt_unit", "B 302"), CFG)})
+
+
+# ---------------- 포함 관계 ----------------
+
+def test_containment_ratio():
+    assert containment([0, 0, 100, 100], [10, 10, 50, 50]) == pytest.approx(1.0)
+    assert containment([0, 0, 100, 100], [200, 200, 250, 250]) == 0.0
+
+
+def test_contained_removed_except_keep_pairs():
+    pairs = CFG["gdino"]["contain_keep_pairs"]
+    big, small = [0, 0, 200, 100], [20, 20, 120, 80]      # 작은 상자가 큰 상자 안 (IoU 0.3 < 0.8)
+    # 005 사례: medicine 안의 apt_unit → 낮은 쪽 제거
+    out = merge_detections([Det("medicine", big, 0.45), Det("apt_unit", small, 0.41)], 0.5, 0.8, 0.7, pairs)
+    assert [d.cls for d in out] == ["medicine"]
+    # 작은 쪽이 확신도가 높으면 큰 쪽 제거
+    out = merge_detections([Det("receipt", big, 0.35), Det("shop_sign", small, 0.6)], 0.5, 0.8, 0.7, pairs)
+    assert [d.cls for d in out] == ["shop_sign"]
+    # 예외 조합은 순서와 상관없이 둘 다 남김
+    for a, b in [("parcel_mail", "delivery_sticker"), ("ticket", "screen"), ("payment_card", "receipt")]:
+        out = merge_detections([Det(a, big, 0.5), Det(b, small, 0.45)], 0.5, 0.8, 0.7, pairs)
+        assert sorted(d.cls for d in out) == sorted([a, b])
+    # 안 겹치면 둘 다
+    keep = remove_contained([big, [300, 0, 400, 100]], [0.5, 0.4], ["receipt", "shop_sign"], 0.7, pairs)
+    assert sorted(keep) == [0, 1]
+
+
+# ---------------- 애매한 기타: OCR 뒤 정보 유무 ----------------
+
+def pending(i, cls, text, **kw):
+    return el(i, cls, text, clip_label="other", clip_agree=False, **kw)
+
+
+def test_confirm_keeps_korean_shop_drops_english_plaque(tmp_path):
+    p = tmp_path / "w.jpg"
+    Image.new("RGB", (200, 100)).save(p)
+    els = [pending(1, "shop_sign", "행복약국"),                       # 패턴은 없지만 동네 단서 → 남음
+           pending(2, "address_sign", "This tree planted on Arbor Day"),  # 정보 0개 → 제외
+           pending(3, "id_document", ""),                            # 동의 없음 + 글자 없음 → 제외
+           el(4, "address_sign", "This tree planted on Arbor Day", clip_label="address_sign", clip_agree=True)]
+    stage = ClipConfirmStage()
+    out = stage(p, els, CFG)
+    assert [e.id for e in out] == [1, 4]                          # 애매한 기타가 아니면 대상 아님
+    assert [(r["id"], r["reason"]) for r in stage.extras["rejected"]] == [(2, "clip_other_no_info"),
+                                                                         (3, "clip_other_no_info")]
+
+
+# ---------------- OCR 속도 ----------------
+
+def test_ocr_resize_factor():
+    assert resize_factor(1600, 330, 48, 4.0, 1280) == pytest.approx(0.8)
+    assert resize_factor(24, 12, 48, 4.0, 1280) == pytest.approx(4.0)
+    assert resize_factor(500, 100, 48, 4.0, 1280) == 1.0
+
+
+def test_ocr_downscale_coords_and_note(tmp_path):
+    p = tmp_path / "w.jpg"
+    Image.new("RGB", (1600, 400)).save(p)
+    big = Element(1, "shop_sign", "grounding_dino", [0, 0, 1500, 300], 0.6)       # crop (0,0)-(1600,330) → ×0.8
+    doc = pending(2, "id_document", "", bbox=[100, 340, 200, 390])                  # 애매한 기타는 text_risk 아니어도 OCR
+    shapes = []
+
+    def engine(crops):
+        shapes.extend(c.shape for c in crops)
+        return [[([[80, 40], [160, 40], [160, 80], [80, 80]], "행복약국", 0.9)], []]
+
+    stage = OcrStage(engine)
+    stage(p, [big, doc], CFG)
+    assert shapes[0][:2] == (264, 1280) and len(shapes) == 2
+    assert big.text_polygons[0][0] == [100.0, 50.0] and big.text_polygons[0][2] == [200.0, 100.0]
+    assert stage.extras["note"].startswith("ocr 읽음 1/2 crop 2개") and "s/crop" in stage.extras["note"]
+
+
+def test_paddle_options_speed_settings():
+    kw = paddle_options(CFG["ocr"])
+    assert kw["text_detection_model_name"] == "PP-OCRv5_mobile_det"
+    assert kw["enable_mkldnn"] is False and kw["lang"] == "korean"
+    assert kw["cpu_threads"] >= 1 and "text_recognition_model_name" not in kw
+    o = dict(CFG["ocr"], cpu_threads=3)
+    assert paddle_options(o)["cpu_threads"] == 3
+
+
+# ---------------- summarize ----------------
+
+def test_summarize_writes_table(tmp_path):
+    spec = importlib.util.spec_from_file_location("summarize", ROOT / "scripts" / "summarize.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    a = analyze([el(1, "shop_sign", "행복약국 망원점입니다 아주 긴 간판 글자 테스트용 문장", clip_label="shop_sign",
+                    clip_agree=True), el(2, "id_document", clip_agree=None)], CFG, "p1")
+    d = tmp_path / "p1"
+    d.mkdir()
+    (d / "analysis.json").write_text(json.dumps(a.to_dict(), ensure_ascii=False), encoding="utf-8")
+    (d / "rejected.json").write_text(json.dumps([{"id": 3, "class": "ticket", "det_conf": 0.45,
+                                                  "reason": "clip_other_no_info", "clip_top3": {"other": 0.4},
+                                                  "ocr_text": "This tree"}]), encoding="utf-8")
+    text = mod.summarize(tmp_path)
+    assert "== p1 ==" in text and "신원 근거: critical_id" in text
+    assert "clip_other_no_info" in text and "…" in text            # ocr_text 30자에서 자름
+    assert " O " in text and " - " in text                         # clip_agree 표시

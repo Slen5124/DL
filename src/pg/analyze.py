@@ -9,7 +9,7 @@
     <이름>_original.jpg  원본 해상도 사본 (메타데이터 없음) — 3단계 합성용
     elements.json        요소 목록 (python -m pg.pipeline --elements 로 다시 점수 계산 가능)
     analysis.json        점수 결과 + image(크기·축소 비율·좌표 기준) + run(단계 시간·오류)
-    rejected.json        CLIP이 '기타'로 뺀 후보
+    rejected.json        CLIP이 '기타'로 뺀 후보 (reason: clip_other_sure | clip_other_no_info)
     overlay.png          요소 색·번호·클래스 표시 (제외 후보는 회색 점선)
     masks/               요소별 마스크 PNG (작업 사본 크기)
     errors.txt           오류가 있을 때만, 자세한 내용
@@ -28,7 +28,7 @@ from typing import Any, Optional, Sequence
 from PIL import Image, ImageDraw, ImageFont
 
 from pg.config import load_config
-from pg.pipeline import STAGE_ORDER, Stage, build_stages, run_stages
+from pg.pipeline import Stage, build_stages, enabled_modules, run_stages
 from pg.preprocess import prepare_input
 from pg.schema import Element
 from pg.score import analyze
@@ -219,8 +219,7 @@ def run(images: list[Path], out_dir: Path, cfg: dict[str, Any], stages: Optional
     from pg.models import device_name
     stages = build_stages(cfg) if stages is None else stages
     out_dir.mkdir(parents=True, exist_ok=True)
-    mods = cfg.get("modules", {}) or {}
-    on = " ".join(k for k in STAGE_ORDER if mods.get(k, True))
+    on = " ".join(enabled_modules(cfg))
     _append_log(log_path, [f"== {datetime.now():%Y-%m-%d %H:%M} | {device_name()} | 모듈: {on} | "
                            f"사진 {len(images)} | out: {out_dir} =="])
     used: set[str] = set()

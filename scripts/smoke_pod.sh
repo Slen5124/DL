@@ -58,3 +58,7 @@ else
   echo "OK  ~/.paddlex 없음"
 fi
 rm -f "$MARK"
+
+echo
+echo "---- 결과 요약 (summary.txt) ----"
+python scripts/summarize.py "$OUT"

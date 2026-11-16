@@ -48,6 +48,9 @@ class Element:
     qr_data: str = ""                            # QR 해독 결과
     # 3단계 CLIP
     clip_label: str = ""
+    # CLIP이 G-DINO 클래스(또는 같은 그룹)에 동의했는지. None = CLIP 안 돌림 (예전 파일도 None으로 읽힘)
+    # 신원 클래스(evidence_required_for)는 False면 클래스만으로 생기는 정보를 인정하지 않는다.
+    clip_agree: Optional[bool] = None
     # 4단계 마스크
     mask_type: str = ""                          # text | bbox | ellipse
     mask: str = ""                               # 마스크 파일 경로

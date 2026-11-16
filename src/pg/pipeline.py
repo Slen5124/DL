@@ -20,8 +20,14 @@ from pg.config import load_config
 from pg.schema import Analysis, Element, load_elements
 from pg.score import analyze
 
-# 실행 순서 (config modules의 키)
-STAGE_ORDER = ["gdino", "qr", "face", "scene", "clip_reclass", "ocr", "mask"]
+# 실행 순서. clip_confirm(OCR 뒤 '기타' 확인)은 config modules.clip_reclass를 따른다.
+STAGE_ORDER = ["gdino", "qr", "face", "scene", "clip_reclass", "ocr", "clip_confirm", "mask"]
+_MODULE_KEY = {"clip_confirm": "clip_reclass"}
+
+
+def enabled_modules(cfg: dict[str, Any]) -> list[str]:
+    mods = cfg.get("modules", {}) or {}
+    return [k for k in STAGE_ORDER if mods.get(_MODULE_KEY.get(k, k), True)]
 
 
 class Stage(Protocol):
@@ -75,13 +81,14 @@ def build_stages(cfg: dict[str, Any]) -> list[Stage]:
     from pg.detect.qr import QrStage
     from pg.detect.scene import SceneStage
     from pg.mask import MaskStage
-    from pg.verify.clip_reclass import ClipReclassStage
+    from pg.verify.clip_reclass import ClipConfirmStage, ClipReclassStage
     from pg.verify.ocr import OcrStage
 
-    makers = {"gdino": GDinoStage, "qr": QrStage, "face": FaceStage, "scene": SceneStage,
-              "clip_reclass": ClipReclassStage, "ocr": OcrStage, "mask": MaskStage}
-    mods = cfg.get("modules", {}) or {}
-    return [makers[k]() for k in STAGE_ORDER if mods.get(k, True)]
+    reclass = ClipReclassStage()
+    made = {"gdino": GDinoStage(), "qr": QrStage(), "face": FaceStage(), "scene": SceneStage(),
+            "clip_reclass": reclass, "ocr": OcrStage(), "clip_confirm": ClipConfirmStage(reclass),
+            "mask": MaskStage()}
+    return [made[k] for k in enabled_modules(cfg)]
 
 
 def analyze_elements(elements: list[Element], cfg: dict[str, Any] | None = None, image_id: str = "") -> Analysis:

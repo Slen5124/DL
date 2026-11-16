@@ -19,12 +19,12 @@ classes:
   parcel_mail:      {prompts: ["shipping label", "envelope", "mail with address"], det_threshold: 0.30, text_risk: true}
   delivery_sticker: {prompts: ["food delivery receipt sticker"], det_threshold: 0.25, text_risk: true}
   receipt:          {prompts: ["receipt"], det_threshold: 0.30, text_risk: true}
-  id_badge:         {prompts: ["business card", "employee ID badge", "student ID card"], det_threshold: 0.30, text_risk: true}
-  id_document:      {prompts: ["ID card", "passport", "driver's license"], det_threshold: 0.35, text_risk: false}
-  payment_card:     {prompts: ["credit card"], det_threshold: 0.35, text_risk: true}
-  ticket:           {prompts: ["boarding pass", "ticket"], det_threshold: 0.30, text_risk: true}
+  id_badge:         {prompts: ["business card", "employee ID badge", "student ID card"], det_threshold: 0.40, text_risk: true}
+  id_document:      {prompts: ["ID card", "passport", "driver's license"], det_threshold: 0.40, text_risk: false}
+  payment_card:     {prompts: ["credit card"], det_threshold: 0.40, text_risk: true}
+  ticket:           {prompts: ["boarding pass", "ticket"], det_threshold: 0.40, text_risk: true}
   screen:           {prompts: ["smartphone screen", "computer monitor"], det_threshold: 0.35, text_risk: true}
-  medicine:         {prompts: ["medicine bag", "prescription paper"], det_threshold: 0.30, text_risk: true}
+  medicine:         {prompts: ["medicine bag", "prescription paper"], det_threshold: 0.40, text_risk: true}
   # 별도 모듈
   qr_code:          {det_threshold: 0.0, text_risk: false}
   face:             {det_threshold: 0.60, text_risk: false}
@@ -58,6 +58,16 @@ combo:
 
 # 글자가 정확히 안 잡혀도 이 클래스가 있으면 '이름이 있다'고 간주
 assume_name_for: [id_badge, parcel_mail, ticket, medicine]
+
+# 신원 클래스 증거 요구: 이 클래스들은 CLIP이 동의(clip_agree=true)하지 않으면
+# 클래스만으로 생기는 정보(critical_id, affiliation, 가정된 이름)를 인정하지 않고 OCR 패턴으로 확인된 정보만 인정.
+# (clip_agree가 비어 있으면 = CLIP을 안 돌렸으면 예전처럼 인정)
+evidence_required_for: [id_document, payment_card, id_badge, medicine, ticket]
+
+# 글자 패턴 보조 설정
+patterns:
+  # 영어 이름은 "Name:" 처럼 콜론이 있을 때만, 그리고 이 단어들은 이름이 아님 (대소문자 무시)
+  en_name_stopwords: ["Room", "No", "Tel", "Date", "Time", "Number"]   # 따옴표 필수 (YAML은 No를 false로 읽음)
 
 # 점수 구간 (게이지 색)
 bands:
@@ -130,6 +140,14 @@ gdino:
   prompts_per_pass: 10     # 프롬프트를 몇 개씩 나눠 넣을지 (0 = 한 번에 전부). 많이 넣으면 tiny 모델 정확도가 떨어짐
   nms_iou: 0.5             # 같은 클래스끼리 겹침 제거
   cross_class_iou: 0.8     # 클래스가 달라도 거의 같은 상자면 확신도 높은 쪽만 남김
+  contain_ratio: 0.7       # 작은 상자 면적의 이만큼이 큰 상자 안에 있으면 확신도 낮은 쪽 제거
+  contain_keep_pairs:      # 단, 이 조합은 진짜로 안에 들어 있는 경우가 많으니 둘 다 남김 (순서 무관)
+    - [parcel_mail, delivery_sticker]
+    - [screen, ticket]
+    - [screen, payment_card]
+    - [receipt, payment_card]
+    - [id_badge, face]
+    - [id_document, face]
   sahi:
     enabled: false         # 작은 글자 표지판용 타일 탐지 (느려짐)
     tile: 1024
@@ -151,6 +169,9 @@ clip:
   # 애매하면 남겨서 OCR까지 진행 (놓치는 것보다 한 번 더 보는 게 낫다)
   reject_threshold: 0.6
   reject_margin: 0.15
+  # 1등이 '기타'인데 위 기준에 못 미치면(애매) OCR까지 보낸 뒤, 그 요소에서 나오는 정보 항목이 0개면 제외
+  # 다른 그룹이라도 CLIP 1등 확률이 이 값 이상이고 G-DINO 클래스가 CLIP 상위 3위 밖이면 CLIP 1등으로 바꿈
+  cross_group_threshold: 0.45
   # 같은 그룹 안에서만 CLIP 1등 클래스로 바꿈
   reclass_groups:
     card: [id_badge, id_document, payment_card]
@@ -196,6 +217,10 @@ ocr:
   margin: 0.10             # 글자 위험물 상자를 이만큼 넓혀서 자름
   min_short_side: 48       # 자른 글자 영역의 짧은 변이 이보다 작으면 확대
   max_upscale: 4.0
+  max_long_side: 1280      # 자른 영역의 긴 변이 이보다 크면 줄여서 넣음 (속도)
+  det_model: PP-OCRv5_mobile_det   # 글자 위치 찾기 모델 (server보다 훨씬 빠름)
+  rec_model: null          # 글자 읽기 모델. null = lang(korean)에 맞는 기본 모델
+  cpu_threads: null        # null = os.cpu_count()
   cache_dir: paddle_cache  # PaddleX 모델 캐시 (파드 홈 ~/.paddlex 대신 프로젝트 폴더 안)
 
 # 마스크 넓히기 (작업 사본 기준 픽셀)

@@ -39,6 +39,29 @@ def nms(boxes: Sequence[Sequence[float]], scores: Sequence[float], iou_th: float
     return keep
 
 
+def containment(a: Sequence[float], b: Sequence[float]) -> float:
+    """겹친 면적 ÷ 작은 상자 면적 (작은 상자가 큰 상자 안에 얼마나 들어가 있나)."""
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return ix * iy / small if small > 0 else 0.0
+
+
+def remove_contained(boxes: Sequence[Sequence[float]], scores: Sequence[float], classes: Sequence[str],
+                     ratio: float, keep_pairs: Sequence[Sequence[str]] = ()) -> list[int]:
+    """작은 상자가 큰 상자 안에 ratio 이상 들어가 있으면 확신도 낮은 쪽을 버린다.
+    keep_pairs의 클래스 조합(순서 무관)은 둘 다 남긴다. 남긴 인덱스를 확신도 순으로 돌려준다."""
+    pairs = {frozenset(p) for p in keep_pairs}
+    order = sorted(range(len(boxes)), key=lambda i: scores[i], reverse=True)
+    keep: list[int] = []
+    for i in order:
+        drop = any(containment(boxes[i], boxes[j]) >= ratio and frozenset((classes[i], classes[j])) not in pairs
+                   for j in keep)
+        if not drop:
+            keep.append(i)
+    return keep
+
+
 def clip_box(box: Sequence[float], w: int, h: int) -> list[float]:
     x1, y1, x2, y2 = box
     return [max(0.0, min(float(x1), w)), max(0.0, min(float(y1), h)),

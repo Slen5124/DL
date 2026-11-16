@@ -142,13 +142,26 @@ def find_booking_ref(text: str) -> list[PatternHit]:
     return hits
 
 
-_NAME_CTX = re.compile(
-    r"(받는\s?분|받는\s?사람|수령인|성명|이름|고객명|Name)\s*[:：]?\s*([가-힣]{2,4}|[A-Z][a-zA-Z]+(?:\s[A-Z][a-zA-Z]+)?)"
-)
+_NAME_LABEL = r"(받는\s?분|받는\s?사람|수령인|성명|이름|고객명|Name)"
+# 한글 이름: 라벨 뒤 콜론 있어도 없어도
+_NAME_KO = re.compile(_NAME_LABEL + r"\s*[:：]?\s*([가-힣]{2,4})")
+# 영어 이름: 라벨 뒤에 콜론이 있을 때만 ("Name Room No" 같은 안내문 칸 제목은 이름 아님)
+_NAME_EN = re.compile(_NAME_LABEL + r"\s*[:：]\s*([A-Z][a-zA-Z]+(?:\s[A-Z][a-zA-Z]+)?)")
+DEFAULT_EN_NAME_STOPWORDS = ("Room", "No", "Tel", "Date", "Time", "Number")
 
 
-def find_name(text: str) -> list[PatternHit]:
-    return [PatternHit("name", m.group(2), m.group(0)) for m in _NAME_CTX.finditer(text)]
+def find_name(text: str, stopwords=None) -> list[PatternHit]:
+    stop = {str(w).lower() for w in (DEFAULT_EN_NAME_STOPWORDS if stopwords is None else stopwords)}
+    hits = [PatternHit("name", m.group(2), m.group(0)) for m in _NAME_KO.finditer(text)]
+    for m in _NAME_EN.finditer(text):
+        words = []
+        for w in m.group(2).split():
+            if w.lower() in stop:            # "John Tel" → "John", "Room No" → 없음
+                break
+            words.append(w)
+        if words:
+            hits.append(PatternHit("name", " ".join(words), m.group(0)))
+    return hits
 
 
 PATTERN_FUNCS: list[Callable[[str], list[PatternHit]]] = [
@@ -157,14 +170,16 @@ PATTERN_FUNCS: list[Callable[[str], list[PatternHit]]] = [
 ]
 
 
-def find_patterns(text: str) -> list[PatternHit]:
-    """글자 전체에서 패턴을 찾고 (type, value) 기준으로 중복을 없앤다."""
+def find_patterns(text: str, name_stopwords=None) -> list[PatternHit]:
+    """글자 전체에서 패턴을 찾고 (type, value) 기준으로 중복을 없앤다.
+    name_stopwords: 영어 이름에서 뺄 단어 (None이면 기본값, config patterns.en_name_stopwords)."""
     if not text:
         return []
     seen, out = set(), []
     card_digits = set()
     for fn in PATTERN_FUNCS:
-        for h in fn(text):
+        hits = fn(text, name_stopwords) if fn is find_name else fn(text)
+        for h in hits:
             if h.type == "card_number":
                 card_digits.add(h.value)
             # 카드번호 일부가 전화번호로 다시 잡히는 것 방지

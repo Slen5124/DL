@@ -39,6 +39,20 @@ def _compact(text: str, n: int = 24) -> str:
     return re.sub(r"\s+", "", text)[:n]
 
 
+def hangul_count(text: str) -> int:
+    return len(re.findall(r"[가-힣]", text))
+
+
+def name_stopwords(cfg: dict[str, Any]):
+    return (cfg.get("patterns", {}) or {}).get("en_name_stopwords")
+
+
+def class_info_allowed(e: Element, cfg: dict[str, Any]) -> bool:
+    """신원 클래스(evidence_required_for)는 CLIP이 동의하지 않으면(clip_agree=False)
+    클래스만으로 생기는 정보를 인정하지 않는다. None(CLIP 안 돌림)은 예전처럼 인정."""
+    return not (e.cls in cfg.get("evidence_required_for", []) and e.clip_agree is False)
+
+
 def det_factor(e: Element, cfg: dict[str, Any]) -> float:
     full = cfg["confidence"]["det_full"]
     return max(0.0, min(1.0, e.det_conf / full))
@@ -68,7 +82,7 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
     # 1) 글자 패턴 (읽힐 때만)
     pats: list[PatternHit] = list(e.patterns)
     if readable and not pats:
-        pats = find_patterns(e.ocr_text)
+        pats = find_patterns(e.ocr_text, name_stopwords(cfg))
     if readable:
         for p in pats:
             if p.type in PATTERN_TO_INFO and p.type != "boarding_pass":
@@ -84,16 +98,20 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
 
     # 3) 클래스 자체가 주는 정보
     if readable and e.cls in CLUE_TEXT_CLASSES and "exact_address" not in found_types:
-        # 영수증은 첫 단어(가게 이름)만, 나머지는 글자 전체를 단서 값으로
+        # 영수증은 첫 단어(가게 이름)만, 나머지는 글자 전체를 단서 값으로.
+        # 자유 글자는 한글 2글자 이상일 때만 (영어만 있는 안내문·기념판은 패턴으로 확인될 때만 인정)
         clue = e.ocr_text.split()[0] if e.cls == "receipt" else e.ocr_text
-        out.append(("neighborhood_clue", "text:" + _compact(clue), text_conf))
-    if readable and e.cls == "apt_unit" and "unit_number" not in found_types:
+        if hangul_count(clue) >= 2:
+            out.append(("neighborhood_clue", "text:" + _compact(clue), text_conf))
+    if readable and e.cls == "apt_unit" and "unit_number" not in found_types and re.search(r"\d", e.ocr_text):
+        # 동·호수는 거의 항상 숫자가 있음 ("Name Room No" 같은 글자는 제외)
         out.append(("unit_number", "text:" + _compact(e.ocr_text), text_conf))
-    if e.cls == "id_document":
+    allowed = class_info_allowed(e, cfg)
+    if e.cls == "id_document" and allowed:
         out.append(("critical_id", f"id_document:{e.id}", det))
-    if e.cls == "id_badge":
+    if e.cls == "id_badge" and allowed:
         out.append(("affiliation", f"badge:{e.id}", det))
-    if e.cls in cfg.get("assume_name_for", []) and "name" not in found_types:
+    if e.cls in cfg.get("assume_name_for", []) and "name" not in found_types and allowed:
         out.append(("name", f"assumed:{e.id}", det))
     if e.cls == "face":
         out.append(("face", f"face:{e.id}", det))

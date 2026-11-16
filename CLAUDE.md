@@ -70,7 +70,9 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
 - 1단계 완료(테스트 26개 통과): schema, config, preprocess, patterns, info, score, pipeline(요소 JSON → 점수), prep_gallery
 - 2단계 코드 작성(PC 가짜 모델 테스트 통과, 파드 실행 확인 전): detect/(gdino·qr·face·scene), verify/(clip_reclass·ocr),
   mask, models(lazy 로더), pipeline.run_stages·build_stages, `python -m pg.analyze` CLI, scripts/smoke_pod.sh
-  - 순서: gdino → qr → face → scene → clip_reclass → ocr → mask → 점수. 좌표·마스크는 작업 사본 기준(analysis.json의 image.scale)
+  - 순서: gdino → qr → face → scene → clip_reclass → ocr → clip_confirm → mask → 점수. 좌표·마스크는 작업 사본 기준(analysis.json의 image.scale)
+  - 오탐 대책: 애매한 CLIP '기타'는 OCR 뒤 정보 0개면 제외, 신원 클래스는 clip_agree=False면 클래스만으로 정보 안 생김,
+    영어만 있는 자유 글자는 동네 단서 아님, 포함 관계 중복 제거(contain_keep_pairs 예외). 결과 확인: scripts/summarize.py
   - window_view는 창문 영역을 몰라 기본 keep(점수에만 반영)
 - 2단계 남은 것: 자동 정답 COCO 내보내기, 갤러리 얼굴 블러
 - 이후: 3단계 처리·검사, 4단계 Gradio, 5단계 LoRA, 6단계 증류, 7단계 평가
