@@ -133,8 +133,8 @@ def test_business_numbers_are_location():
     a = analyze([el(1, "receipt", "하늘분식 TEL 053-123-4567", clip_agree=True)], CFG)
     assert a.scores["identity"].score == 0
     a = analyze([el(1, "screen", "A/S 문의 1544-7777", clip_agree=True)], CFG)
-    assert a.scores["identity"].score == 0
-    assert ("neighborhood_clue", "phone:15447777") in info(el(1, "screen", "A/S 문의 1544-7777", clip_agree=True))
+    assert a.scores["identity"].score == 0 and a.scores["location"].score == 0
+    assert info(el(1, "screen", "A/S 문의 1544-7777", clip_agree=True)) == []        # 대표번호는 정보 없음
     # 개인 물건이라도 지역번호는 업체 번호
     assert "phone_full" not in info_types(el(1, "parcel_mail", "보내는 곳 02-123-4567"))
 
@@ -164,3 +164,29 @@ def test_contributions_never_negative():
     a = analyze(els, CFG)
     assert any(i.type == "name_combo" for i in a.info_items)
     assert all(v >= 0 for e in a.elements for v in e.contribution.values())
+
+
+# ---------------- v2 후속: 대표번호·숫자 섞인 단어·서식 칸 제목 ----------------
+
+def test_rep_number_no_info():
+    assert info(el(1, "screen", "1588-1234", clip_agree=True)) == []
+    assert analyze([el(1, "screen", "1588-1234", clip_agree=True)], CFG).scores["location"].score == 0
+    # 지역번호는 그대로 위치 단서
+    assert ("neighborhood_clue", "phone:0531234567") in info(el(1, "receipt", "053-123-4567"))
+
+
+def test_number_words_not_place_suffix():
+    assert "neighborhood_clue" not in info_types(el(1, "shop_sign", "2002년 01월 01일(시)06시 50분"))
+    assert not is_place_text("06시 50분", CFG)
+    assert "neighborhood_clue" in info_types(el(1, "shop_sign", "망원역"))
+    assert "neighborhood_clue" in info_types(el(1, "shop_sign", "수성구"))
+
+
+def test_korean_name_form_labels():
+    def names(text):
+        return {h.value for h in find_patterns(text) if h.type == "name"}
+    assert names("이름 학과 남자") == set()
+    assert names("성명: 연락처") == set()
+    assert names("이름 전화번호") == set()             # 4글자 + 칸 제목으로 시작
+    assert names("이름 홍길동") == {"홍길동"}
+    assert names("성명 주소연") == {"주소연"}           # 3글자 이하는 정확히 같을 때만 칸 제목

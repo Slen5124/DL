@@ -76,7 +76,7 @@ def pattern_opts(cfg: dict[str, Any]) -> dict[str, Any]:
     """find_patterns에 넘길 config 보조 설정."""
     p = cfg.get("patterns", {}) or {}
     return {"name_stopwords": p.get("en_name_stopwords"), "myeon_stopwords": p.get("myeon_suffix_stopwords"),
-            "booking_stopwords": p.get("booking_stopwords")}
+            "booking_stopwords": p.get("booking_stopwords"), "ko_name_stopwords": p.get("ko_name_stopwords")}
 
 
 def clip_says_other_class(e: Element) -> bool:
@@ -123,6 +123,8 @@ def has_place_suffix(text: str, cfg: dict[str, Any]) -> bool:
         return True
     singles = {s for s in suffixes if len(s) == 1}
     for tok in text.split():
+        if re.search(r"\d", tok):           # "06시", "50분", "01일(시)06시" 같은 숫자 섞인 단어는 지명 아님
+            continue
         h = "".join(re.findall(r"[가-힣]", tok))
         if 2 <= len(h) <= 6 and h[-1] in singles and h not in stop and not h.endswith("으로"):
             return True
@@ -167,9 +169,12 @@ def receipt_store_name(text: str, cfg: dict[str, Any]) -> str | None:
     return None
 
 
-def phone_info(p: PatternHit, e: Element, cfg: dict[str, Any], conf: float) -> tuple[str, str, float]:
-    """전화번호 → 정보 항목. 지역번호·대표번호는 업체 번호(위치 단서).
-    휴대폰은 개인 물건 클래스(phone_identity_for)에서만 신원, 간판류(phone_as_location_for)·그 밖의 클래스는 위치 단서."""
+def phone_info(p: PatternHit, e: Element, cfg: dict[str, Any], conf: float) -> tuple[str, str, float] | None:
+    """전화번호 → 정보 항목. 대표번호(15xx·16xx·18xx)는 전국 공통이라 정보 없음(None).
+    지역번호는 업체 번호(위치 단서). 휴대폰은 개인 물건 클래스(phone_identity_for)에서만 신원,
+    간판류(phone_as_location_for)·그 밖의 클래스는 위치 단서."""
+    if p.type == "phone_rep":
+        return None
     personal = e.cls in (cfg.get("phone_identity_for", []) or [])
     place = e.cls in (cfg.get("phone_as_location_for", []) or [])
     if phone_kind(p) == "business" or place or not personal:
@@ -216,7 +221,9 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
     if readable:
         for p in pats:
             if p.type in PHONE_TYPES:
-                out.append(phone_info(p, e, cfg, text_conf))
+                item = phone_info(p, e, cfg, text_conf)
+                if item:
+                    out.append(item)
             elif p.type in PATTERN_TO_INFO and p.type != "boarding_pass":
                 out.append((PATTERN_TO_INFO[p.type], p.value, text_conf))
 

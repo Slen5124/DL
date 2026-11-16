@@ -68,7 +68,8 @@ evidence_required_for: [id_document, payment_card, id_badge, medicine, ticket, p
 # (간판·정류장·주소판의 전화는 가게·장소 번호. 한 요소의 동네 단서는 하나만 셈)
 phone_as_location_for: [shop_sign, transit_sign, address_sign, apt_unit]
 # 휴대폰(010 등)은 이 개인 물건 클래스에서만 신원. 그 밖의 클래스(영수증·간판 등)에서는 위치 단서.
-# 지역번호(02, 031~064)와 대표번호(15xx·16xx·18xx-xxxx)는 어떤 클래스에서 나와도 업체 번호 → 위치 단서.
+# 지역번호(02, 031~064)는 어떤 클래스에서 나와도 업체 번호 → 위치 단서.
+# 대표번호(15xx·16xx·18xx-xxxx)는 전국 공통 번호라 위치 단서도 아님 → 정보 항목을 만들지 않음.
 phone_identity_for: [parcel_mail, delivery_sticker, id_badge, ticket, medicine, screen]
 
 # 얼굴: 사진 안 얼굴이 여러 개여도 신원 축에서는 하나로 묶음
@@ -81,6 +82,9 @@ faces:
 # 글자 패턴 보조 설정
 patterns:
   # 영어 이름은 "Name:" 처럼 콜론이 있을 때만, 그리고 이 단어들은 이름이 아님 (대소문자 무시)
+  # 한글 이름: 라벨("이름", "성명" 등) 뒤 단어가 서식 칸 제목이면 이름이 아님 ("이름 학과 남자")
+  ko_name_stopwords: ["학과", "학번", "성별", "연락처", "전화", "주소", "나이", "생년", "소속", "직위", "직급", "부서",
+                      "이메일", "비고", "서명"]
   en_name_stopwords: ["Room", "No", "Tel", "Date", "Time", "Number"]   # 따옴표 필수 (YAML은 No를 false로 읽음)
   # 읍·면은 전체 2~4글자일 때만, 그리고 이 어미로 끝나면 지명이 아님 ("하시면", "보내주시면" 같은 문장 끝)
   myeon_suffix_stopwords: ["시면", "으면", "하면", "되면", "이면", "라면", "다면", "려면", "주면", "보면"]

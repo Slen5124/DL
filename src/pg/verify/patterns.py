@@ -208,9 +208,21 @@ _NAME_EN = re.compile(_NAME_LABEL + r"\s*[:：]\s*([A-Z][a-zA-Z]+(?:\s[A-Z][a-zA
 DEFAULT_EN_NAME_STOPWORDS = ("Room", "No", "Tel", "Date", "Time", "Number")
 
 
-def find_name(text: str, stopwords=None) -> list[PatternHit]:
+DEFAULT_KO_NAME_STOPWORDS = ("학과", "학번", "성별", "연락처", "전화", "주소", "나이", "생년", "소속", "직위", "직급",
+                             "부서", "이메일", "비고", "서명")
+
+
+def _is_form_label(name: str, ko_stop: set[str]) -> bool:
+    """서식 칸 제목인가: 그대로 같거나, 4글자인데 칸 제목으로 시작 ("전화번호", "생년월일").
+    3글자 이하는 정확히 같을 때만 (실제 이름이 칸 제목 글자로 시작할 수 있어서)."""
+    return name in ko_stop or (len(name) == 4 and any(name.startswith(w) for w in ko_stop))
+
+
+def find_name(text: str, stopwords=None, ko_stopwords=None) -> list[PatternHit]:
     stop = {str(w).lower() for w in (DEFAULT_EN_NAME_STOPWORDS if stopwords is None else stopwords)}
-    hits = [PatternHit("name", m.group(2), m.group(0)) for m in _NAME_KO.finditer(text)]
+    ko_stop = {str(w) for w in (DEFAULT_KO_NAME_STOPWORDS if ko_stopwords is None else ko_stopwords)}
+    hits = [PatternHit("name", m.group(2), m.group(0)) for m in _NAME_KO.finditer(text)
+            if not _is_form_label(m.group(2), ko_stop)]
     for m in _NAME_EN.finditer(text):
         words = []
         for w in m.group(2).split():
@@ -228,18 +240,20 @@ PATTERN_FUNCS: list[Callable[[str], list[PatternHit]]] = [
 ]
 
 
-def find_patterns(text: str, name_stopwords=None, myeon_stopwords=None, booking_stopwords=None) -> list[PatternHit]:
+def find_patterns(text: str, name_stopwords=None, myeon_stopwords=None, booking_stopwords=None,
+                  ko_name_stopwords=None) -> list[PatternHit]:
     """글자 전체에서 패턴을 찾고 (type, value) 기준으로 중복을 없앤다.
     name_stopwords: 영어 이름에서 뺄 단어 (None이면 기본값, config patterns.en_name_stopwords)
     myeon_stopwords: 읍·면으로 치지 않을 어미 (None이면 기본값, config patterns.myeon_suffix_stopwords)
-    booking_stopwords: 예약번호가 아닌 단어 (None이면 기본값, config patterns.booking_stopwords)"""
+    booking_stopwords: 예약번호가 아닌 단어 (None이면 기본값, config patterns.booking_stopwords)
+    ko_name_stopwords: 한글 이름이 아닌 서식 칸 제목 (None이면 기본값, config patterns.ko_name_stopwords)"""
     if not text:
         return []
     seen, out = set(), []
     card_digits = set()
     for fn in PATTERN_FUNCS:
         if fn is find_name:
-            hits = fn(text, name_stopwords)
+            hits = fn(text, name_stopwords, ko_name_stopwords)
         elif fn is find_dong_name:
             hits = fn(text, myeon_stopwords)
         elif fn is find_booking_ref:
