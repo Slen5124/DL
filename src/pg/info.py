@@ -14,9 +14,11 @@ import re
 from typing import Any, Iterable
 
 from pg.schema import Element, InfoItem, PatternHit
-from pg.verify.patterns import find_patterns, qr_patterns
+from pg.verify.patterns import find_patterns, phone_kind, qr_patterns
 
-# 패턴 → 정보 항목
+PHONE_TYPES = ("phone_full", "phone_partial", "phone_rep")
+
+# 패턴 → 정보 항목 (전화번호는 phone_info에서 업체/개인으로 나눔)
 PATTERN_TO_INFO = {
     "road_address": "exact_address",
     "apt_unit": "unit_number",
@@ -43,15 +45,31 @@ def hangul_count(text: str) -> int:
     return len(re.findall(r"[가-힣]", text))
 
 
-# 앞뒤에 문자·숫자·점·하이픈·물결·쉼표가 붙지 않은 독립 숫자 3~4자리 ("1203", "B 302")
-_UNIT_NUM = re.compile(r"(?<![\w.\-~,])\d{3,4}(?![\w.\-~,])")
 # 숫자나 영문 바로 뒤의 동·호·층 ("101동", "3층", "1203호", "B동") — "천호역", "호텔", "동물병원"은 아님
 _UNIT_WORD = re.compile(r"[0-9A-Za-z]\s?[동호층]")
+# 문서번호·연도·날짜가 있는 글자는 동·호수가 아님
+_UNIT_EXCLUDE = [
+    re.compile(r"제\s?[0-9A-Za-z][0-9A-Za-z\-]*\s?호"),          # 제ABC-2022-109호
+    re.compile(r"\d\s?-\s?\d+\s?호"),                           # …-109호
+    re.compile(r"(19|20)\d{2}\s?년"),                            # 2002년
+    re.compile(r"\d{2,4}\s?[./-]\s?\d{1,2}\s?[./-]\s?\d{1,2}"),  # 2026.01.01, 26-1-1
+    re.compile(r"\d{1,2}\s?월\s?\d{1,2}\s?일"),                   # 1월 1일
+]
+
+
+# 숫자만 있는 문 번호판: 공백을 지운 글자 전체가 영문 0~1자 + 숫자 3~4자리 ("1203", "B302", "B 302")
+_UNIT_PLATE_ONLY = re.compile(r"[A-Za-z]?\d{3,4}")
 
 
 def looks_like_unit(text: str) -> bool:
-    """동·호수 글자 대체 규칙. 날짜("01222.06.20~303.03.18"), 긴 숫자("591435"), "IP-217", "1-1"은 제외."""
-    return bool(_UNIT_NUM.search(text) or _UNIT_WORD.search(text))
+    """동·호수 글자 대체 규칙 (apt_unit 요소에만 쓰임).
+    - 아파트 현관 번호판처럼 글자 전체가 숫자 번호뿐이면 인정 ("1203", "B 302")
+    - 그 밖에는 숫자·영문 바로 뒤의 동·호·층만. 문서번호·연도·날짜가 있으면 제외."""
+    if _UNIT_PLATE_ONLY.fullmatch(re.sub(r"\s+", "", text)):
+        return True
+    if any(rx.search(text) for rx in _UNIT_EXCLUDE):
+        return False
+    return bool(_UNIT_WORD.search(text))
 
 
 def pattern_opts(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -68,13 +86,95 @@ def clip_says_other_class(e: Element) -> bool:
     return e.clip_agree is False and e.clip_label != "other"
 
 
-def is_place_text(text: str, cfg: dict[str, Any]) -> bool:
-    """자유 글자가 동네 단서가 될 만한가: 일반 안내·경고 단어(generic_sign_words)를 뺀 뒤 한글이 2글자 이상.
-    OCR이 "주 의"처럼 띄어 읽는 경우가 있어 공백을 지운 글자에서 비교한다."""
+# (b) 짧은 이름 규칙을 쓰는 간판류
+SHORT_NAME_CLASSES = {"shop_sign", "transit_sign", "address_sign"}
+
+
+def _pcfg(cfg: dict[str, Any]) -> dict[str, Any]:
+    return cfg.get("patterns", {}) or {}
+
+
+def strip_generic(text: str, cfg: dict[str, Any]) -> str:
+    """공백을 지운 뒤 안내·경고 단어를 지운 글자 (OCR이 "주 의"처럼 띄어 읽어도 걸리게)."""
     rest = re.sub(r"\s+", "", text)
-    for w in (cfg.get("patterns", {}) or {}).get("generic_sign_words", []) or []:
+    for w in _pcfg(cfg).get("generic_sign_words", []) or []:
         rest = re.sub(re.escape(re.sub(r"\s+", "", str(w))), "", rest, flags=re.I)
-    return hangul_count(rest) >= 2
+    return rest
+
+
+def is_sentence(text: str, cfg: dict[str, Any]) -> bool:
+    """문장 어미로 끝나는가 ("~계십니까?", "~하세요", "~합니다")."""
+    t = text.rstrip()
+    t2 = t.rstrip("!?.~ ")
+    for end in _pcfg(cfg).get("sentence_endings", []) or []:
+        end = str(end)
+        if t.endswith(end) or (end[-1] not in "?." and t2.endswith(end)):
+            return True
+    return False
+
+
+def has_place_suffix(text: str, cfg: dict[str, Any]) -> bool:
+    """(a) 상호·지명 접미어. 2글자 이상은 어디에 있어도, 한 글자는 '한글 2~6글자 단어의 끝'일 때만."""
+    p = _pcfg(cfg)
+    suffixes = [str(s) for s in p.get("place_suffixes", []) or []]
+    stop = {str(s) for s in p.get("place_suffix_stopwords", []) or []}
+    rest = strip_generic(text, cfg)
+    if any(s in rest for s in suffixes if len(s) >= 2):
+        return True
+    singles = {s for s in suffixes if len(s) == 1}
+    for tok in text.split():
+        h = "".join(re.findall(r"[가-힣]", tok))
+        if 2 <= len(h) <= 6 and h[-1] in singles and h not in stop and not h.endswith("으로"):
+            return True
+    return False
+
+
+def is_place_text(text: str, cfg: dict[str, Any], e: Element | None = None) -> bool:
+    """자유 글자가 '장소 이름처럼 생긴 글자'인가 (동네 단서로 인정할지).
+    - 안내·경고 단어를 뺀 한글이 2글자 미만이면 아님
+    - 문장 어미로 끝나면 아님
+    - (a) 상호·지명 접미어가 있으면 인정
+    - 한글 20글자 초과면 (a) 없이는 문장으로 보고 아님
+    - (b) 간판류 + CLIP 동의 + 한글 2~12글자면 인정"""
+    hc = hangul_count(strip_generic(text, cfg))
+    if hc < 2 or is_sentence(text, cfg):
+        return False
+    if has_place_suffix(text, cfg):
+        return True
+    if hc > 20:
+        return False
+    return bool(e is not None and e.cls in SHORT_NAME_CLASSES and e.clip_agree is True and hc <= 12)
+
+
+def _header_regex(word: str) -> re.Pattern:
+    """머리글 단어를 글자 사이 띄어쓰기와 상관없이 찾는 정규식 ("[영 수 증]")."""
+    chars = [re.escape(c) for c in re.sub(r"\s+", "", word)]
+    return re.compile(r"\s*".join(chars), re.I)
+
+
+def receipt_store_name(text: str, cfg: dict[str, Any]) -> str | None:
+    """영수증 가게 이름: 머리글 단어(띄어 읽기 포함)와 한글 1글자 이하 단어를 건너뛰고,
+    문장 어미가 아니고 안내 단어를 뺀 한글이 2~12글자인 첫 단어."""
+    t = text
+    for w in _pcfg(cfg).get("receipt_header_words", []) or []:
+        t = _header_regex(str(w)).sub(" ", t)
+    for tok in t.split():
+        tok = tok.strip("[](){}<>-_|:;,.·*#=~!?\"'")
+        if hangul_count(tok) <= 1 or is_sentence(tok, cfg):
+            continue
+        if 2 <= hangul_count(strip_generic(tok, cfg)) <= 12:
+            return tok
+    return None
+
+
+def phone_info(p: PatternHit, e: Element, cfg: dict[str, Any], conf: float) -> tuple[str, str, float]:
+    """전화번호 → 정보 항목. 지역번호·대표번호는 업체 번호(위치 단서).
+    휴대폰은 개인 물건 클래스(phone_identity_for)에서만 신원, 간판류(phone_as_location_for)·그 밖의 클래스는 위치 단서."""
+    personal = e.cls in (cfg.get("phone_identity_for", []) or [])
+    place = e.cls in (cfg.get("phone_as_location_for", []) or [])
+    if phone_kind(p) == "business" or place or not personal:
+        return ("neighborhood_clue", "phone:" + p.value, conf)
+    return (PATTERN_TO_INFO[p.type], p.value, conf)
 
 
 def class_info_allowed(e: Element, cfg: dict[str, Any]) -> bool:
@@ -113,12 +213,10 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
     pats: list[PatternHit] = list(e.patterns)
     if readable and not pats:
         pats = find_patterns(e.ocr_text, **pattern_opts(cfg))
-    phone_is_place = e.cls in (cfg.get("phone_as_location_for", []) or [])
     if readable:
         for p in pats:
-            if p.type in ("phone_full", "phone_partial") and phone_is_place:
-                # 간판·정류장·주소판의 전화번호는 개인 신원이 아니라 가게·장소 단서
-                out.append(("neighborhood_clue", "phone:" + p.value, text_conf))
+            if p.type in PHONE_TYPES:
+                out.append(phone_info(p, e, cfg, text_conf))
             elif p.type in PATTERN_TO_INFO and p.type != "boarding_pass":
                 out.append((PATTERN_TO_INFO[p.type], p.value, text_conf))
 
@@ -132,12 +230,16 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
 
     # 3) 클래스 자체가 주는 정보
     if readable and e.cls in CLUE_TEXT_CLASSES and "exact_address" not in found_types:
-        # 영수증은 첫 단어(가게 이름)만, 나머지는 글자 전체를 단서 값으로.
-        # 자유 글자는 (a) CLIP이 다른 클래스라고 보지 않았고 (b) 안내·경고 단어를 뺀 한글이 2글자 이상일 때만.
-        # 영어만 있는 글자·안내문은 패턴으로 확인될 때만 인정.
-        clue = e.ocr_text.split()[0] if e.cls == "receipt" else e.ocr_text
-        if not clip_says_other_class(e) and is_place_text(clue, cfg):
-            out.append(("neighborhood_clue", "text:" + _compact(clue), text_conf))
+        # 자유 글자는 CLIP이 다른 클래스라고 보지 않았고(clip_says_other_class 아님) 장소 이름처럼 생겼을 때만.
+        # 영수증은 머리글을 건너뛴 가게 이름 한 단어, 나머지는 글자 전체가 장소 이름 같아야 함.
+        # 영어만 있는 글자·안내문·문장은 패턴으로 확인될 때만 인정.
+        if not clip_says_other_class(e):
+            if e.cls == "receipt":
+                clue = receipt_store_name(e.ocr_text, cfg)
+            else:
+                clue = e.ocr_text if is_place_text(e.ocr_text, cfg, e) else None
+            if clue:
+                out.append(("neighborhood_clue", "text:" + _compact(clue), text_conf))
     # 동·호수 글자 대체: 이 요소에서 다른 패턴(번호판·전화·주소 등)이 하나도 안 나왔을 때만
     if (readable and e.cls == "apt_unit" and not pats and "unit_number" not in found_types
             and looks_like_unit(e.ocr_text)):
@@ -147,10 +249,12 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
         out.append(("critical_id", f"id_document:{e.id}", det))
     if e.cls == "id_badge" and allowed:
         out.append(("affiliation", f"badge:{e.id}", det))
-    if e.cls in cfg.get("assume_name_for", []) and "name" not in found_types and allowed:
+    # 가정된 이름: 글자가 하나라도 읽힌 물건만 (글자 없는 물체는 이름이 있다고 볼 근거가 없음)
+    if e.cls in cfg.get("assume_name_for", []) and "name" not in found_types and allowed and readable:
         out.append(("name", f"assumed:{e.id}", det))
     if e.cls == "face":
-        out.append(("face", f"face:{e.id}", det))
+        # 얼굴은 사진 전체에서 항목 하나로 묶임 (점수는 score.item_p에서 얼굴 수로 계산)
+        out.append(("face", "faces", det))
     if e.cls == "window_view":
         out.append(("neighborhood_clue", "window_view", det))
     return one_clue_per_element(out)

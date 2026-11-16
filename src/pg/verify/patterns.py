@@ -35,6 +35,17 @@ def _only_digits(s: str) -> str:
 
 _PHONE_FULL = re.compile(r"(?<!\d)(01[016789]|0[2-6]\d?)[-.\s]?(\d{3,4})[-.\s]?(\d{4})(?!\d)")
 _PHONE_MASKED = re.compile(r"(?<!\d)(?:01[016789][-.\s]?)?[*xX]{3,4}[-.\s]?(\d{4})(?!\d)")
+# 대표번호 15xx·16xx·18xx-xxxx (업체 번호)
+_PHONE_REP = re.compile(r"(?<![\d-])(1[568]\d{2})[-.\s]?(\d{4})(?!\d)")
+_MOBILE_PREFIX = re.compile(r"^01[016789]")
+_LANDLINE_PREFIX = re.compile(r"^(02|0[3-6][1-5])")
+
+
+def phone_kind(hit: PatternHit) -> str:
+    """'business'(지역번호·대표번호) 또는 'mobile'(휴대폰, 가려진 번호 포함)."""
+    if hit.type == "phone_rep" or (hit.type == "phone_full" and _LANDLINE_PREFIX.match(hit.value)):
+        return "business"
+    return "mobile"
 
 
 def find_phone(text: str) -> list[PatternHit]:
@@ -43,6 +54,8 @@ def find_phone(text: str) -> list[PatternHit]:
         hits.append(PatternHit("phone_full", _only_digits(m.group(0)), m.group(0)))
     for m in _PHONE_MASKED.finditer(text):
         hits.append(PatternHit("phone_partial", "tail:" + m.group(1), m.group(0)))
+    for m in _PHONE_REP.finditer(text):
+        hits.append(PatternHit("phone_rep", _only_digits(m.group(0)), m.group(0)))
     return hits
 
 
@@ -109,15 +122,20 @@ def find_road_address(text: str) -> list[PatternHit]:
     return hits
 
 
-_UNIT_FULL = re.compile(r"(?<!\d)(\d{1,4})\s?동\s?(\d{1,4})\s?호")
-_UNIT_DONG = re.compile(r"(?<!\d)(\d{2,4})\s?동(?![가-힣])")
-_UNIT_HO = re.compile(r"(?<!\d)(\d{3,4})\s?호(?![가-힣])")
+# 앞에 하이픈이 붙은 번호(문서번호 "제ABC-2022-109호")는 동·호수가 아님
+_UNIT_FULL = re.compile(r"(?<![\d-])(\d{1,4})\s?동\s?(\d{1,4})\s?호")
+_UNIT_DONG = re.compile(r"(?<![\d-])(\d{2,4})\s?동(?![가-힣])")
+_UNIT_HO = re.compile(r"(?<![\d-])(\d{3,4})\s?호(?![가-힣])")
+_DOC_NO = re.compile(r"제\s?[0-9A-Za-z][0-9A-Za-z\-]*\s?호")
 
 
 def find_apt_unit(text: str) -> list[PatternHit]:
     hits = []
     full_spans = []
+    doc_spans = [m.span() for m in _DOC_NO.finditer(text)]     # 문서번호 "제…호" 안은 건너뜀
     for m in _UNIT_FULL.finditer(text):
+        if any(a < m.end() and m.start() < b for a, b in doc_spans):
+            continue
         hits.append(PatternHit("apt_unit", f"{m.group(1)}동{m.group(2)}호", m.group(0)))
         full_spans.append(m.span())
 
@@ -126,6 +144,8 @@ def find_apt_unit(text: str) -> list[PatternHit]:
 
     for rx, suffix in ((_UNIT_DONG, "동"), (_UNIT_HO, "호")):
         for m in rx.finditer(text):
+            if any(a < m.end() and m.start() < b for a, b in doc_spans):
+                continue
             if not inside(m.span()):
                 hits.append(PatternHit("apt_unit", f"{m.group(1)}{suffix}", m.group(0)))
     return hits

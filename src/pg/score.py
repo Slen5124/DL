@@ -14,6 +14,11 @@ from pg.schema import AXES, Analysis, AxisScore, Element, InfoItem
 
 def item_p(item: InfoItem, axis: str, cfg: dict[str, Any]) -> float:
     w = cfg["info_weights"].get(item.type, {}).get(axis, 0.0)
+    if item.type == "face" and w > 0:
+        # 얼굴 여러 개는 항목 하나: min(max_p, w + step × (n − 1)) × 확신도
+        f = cfg.get("faces", {}) or {}
+        n = max(1, len(item.sources))
+        w = min(f.get("max_p", 0.30), w + f.get("step", 0.05) * (n - 1))
     return max(0.0, min(1.0, w * item.conf))
 
 
@@ -57,11 +62,24 @@ def analyze(elements: list[Element], cfg: dict[str, Any], image_id: str = "") ->
         reasons = [{"type": i.type, "value": i.value, "p": round(p, 3), "sources": i.sources} for i, p in top]
         scores[ax] = AxisScore(round(s, 1), band(s, cfg), reasons)
 
+    # 얼굴은 상한이 있어 하나씩 빼면 기여도가 0으로 보임 → 얼굴 전부를 뺐을 때 줄어드는 점수를 얼굴 수로 나눔
+    face_ids = {sid for i in items if i.type == "face" for sid in i.sources}
+    face_share: dict[str, float] = {}
+    if face_ids:
+        no_faces, _ = build_info_items(elements, cfg, exclude_ids=face_ids)
+        after = _scores(no_faces, cfg)
+        face_share = {ax: (base[ax] - after[ax]) / len(face_ids) for ax in AXES}
+
     lv = cfg["element_levels"]
     for e in elements:
-        without, _ = build_info_items(elements, cfg, exclude_ids={e.id})
-        after = _scores(without, cfg)
-        e.contribution = {ax: round(base[ax] - after[ax], 1) for ax in AXES}
+        if e.id in face_ids:
+            diff = face_share
+        else:
+            without, _ = build_info_items(elements, cfg, exclude_ids={e.id})
+            after = _scores(without, cfg)
+            diff = {ax: base[ax] - after[ax] for ax in AXES}
+        # 조합 정보(이름+전화) 때문에 음수가 나올 수 있음 → 0 아래로는 표시하지 않음
+        e.contribution = {ax: max(0.0, round(diff[ax], 1)) for ax in AXES}
         m = max(e.contribution.values())
         e.level = "red" if m >= lv["red_at"] else "orange" if m >= lv["orange_at"] else "yellow" if m > 0 else "none"
         e.needs_review = e.id in review

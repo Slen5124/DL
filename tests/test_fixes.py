@@ -67,8 +67,9 @@ def test_parcel_mail_needs_clip_agreement():
     # OCR 이름 패턴이 있으면 인정
     assert "name" in info_types([el(1, "parcel_mail", "받는분 김민수", clip_agree=False)])
     # 동의했거나 CLIP을 안 돌렸으면 예전처럼 가정된 이름
-    assert "name" in info_types([el(1, "parcel_mail", clip_agree=True)])
-    assert "name" in info_types([el(1, "parcel_mail")])
+    # 동의했거나 CLIP을 안 돌렸으면 예전처럼 가정된 이름 (단, 글자가 읽혀야 함)
+    assert "name" in info_types([el(1, "parcel_mail", "택배 TRK 0000", clip_agree=True)])
+    assert "name" in info_types([el(1, "parcel_mail", "택배 TRK 0000")])
 
 
 # ---------------- 동네 단서·동호수 ----------------
@@ -85,8 +86,9 @@ def test_korean_sign_and_english_with_pattern():
     assert "neighborhood_clue" not in {t for t, _, _ in element_info(el(1, "shop_sign", "약 STORE"), CFG)}  # 한글 1자
     # 영어 글자라도 패턴(주소)으로 확인되면 인정
     assert "exact_address" in {t for t, _, _ in element_info(el(1, "address_sign", "This way 망원로 12"), CFG)}
-    # 영수증은 첫 단어(가게 이름) 기준
-    assert element_info(el(1, "receipt", "STARBUCKS 망원점 4,500"), CFG) == []
+    # 영수증: 한글 1글자 이하 단어(STARBUCKS)는 건너뛰고 첫 가게 이름 단어
+    assert [(t, v) for t, v, _ in element_info(el(1, "receipt", "STARBUCKS 망원점 4,500"), CFG)] == [
+        ("neighborhood_clue", "text:망원점")]
 
 
 def test_apt_unit_text_rule():
@@ -95,8 +97,9 @@ def test_apt_unit_text_rule():
     assert not unit("Name Room No")
     assert not unit("1-1")                 # 003 사례: 지하철 문 번호
     assert not unit("12")
-    assert unit("1203")
+    assert unit("1203")                    # 숫자만 있는 문 번호판
     assert unit("B 302")
+    assert unit("1203호")
     assert unit("3층")
     assert unit("101동")
     assert not unit("호")                  # 결정 ③: 숫자·영문 바로 뒤일 때만
