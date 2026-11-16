@@ -13,7 +13,7 @@ from pg.process.core import Engines, resolve_actions, run_with_qa
 from pg.process.masks import Patch, composite, context_box, mask_box, original_mask
 from pg.process.ops import (blur_patch, fake_qr_patch, find_qr_corners, make_qr_image, replace_candidates)
 from pg.process.qa import RegionCheck, check_lines, choose_candidate
-from pg.schema import Element
+from pg.schema import Element, TextLine
 from pg.score import analyze
 
 cv2 = pytest.importorskip("cv2")
@@ -60,7 +60,8 @@ def test_original_mask_scales_coords_and_dilation():
     # 작업 사본 bbox [10,10,30,20], scale 0.5 → 원본 [20,20,60,40], dilate(bbox) 4 → 원본 8픽셀
     m, mtype = original_mask(el(1, "receipt", [10, 10, 30, 20]), (200, 100), 0.5, CFG)
     assert mtype == "bbox" and mask_box(m) == (12, 12, 69, 49)
-    poly = el(2, "shop_sign", [0, 0, 50, 30], text_polygons=[[[10, 10], [40, 10], [40, 20], [10, 20]]])
+    # 문서류인데 줄 기록(text_lines)이 없는 예전 파일 → 글자 다각형 (간판은 이제 판 통째로라 ticket으로 확인)
+    poly = el(2, "ticket", [0, 0, 50, 30], text_polygons=[[[10, 10], [40, 10], [40, 20], [10, 20]]])
     m, mtype = original_mask(poly, (200, 100), 0.5, CFG)
     assert mtype == "text" and m[30, 50] and not m[5, 5]          # 글자 다각형 (원본 20~80, 20~40)
     m, mtype = original_mask(Element(3, "face", "face", [50, 10, 90, 50], 0.9), (200, 120), 0.5, CFG)
@@ -245,8 +246,9 @@ def test_ocr_fail_and_black_move_down_within_round():
 def test_resolve_actions():
     els = [el(1, "shop_sign", [0, 0, 10, 10], action="replace"), Element(2, "face", "face", [0, 0, 5, 5], 0.9, action="blur"),
            el(3, "receipt", [0, 0, 5, 5], action="review"), el(4, "receipt", [0, 0, 5, 5], action="blur")]
-    actions, notes = resolve_actions(els, {"1": "keep", "2": "replace", "4": "teleport"}, CFG)
-    assert actions == {1: "keep", 2: "blur", 3: "keep", 4: "blur"}
+    # 얼굴은 이제 replace가 허용 → 허용되지 않는 erase로 확인. 허용 안 되면 클래스 기본 처리(얼굴 replace, 영수증 erase)
+    actions, notes = resolve_actions(els, {"1": "keep", "2": "erase", "4": "teleport"}, CFG)
+    assert actions == {1: "keep", 2: "replace", 3: "keep", 4: "erase"}
     assert "허용되지 않음" in notes[2] and "review" in notes[3] and "허용되지 않음" in notes[4]
 
 
@@ -259,7 +261,9 @@ def make_photo_dir(root: Path, name: str):
     orig.save(d / f"{name}_original.jpg", quality=95)
     orig.resize((200, 150)).save(d / f"{name}_work.jpg", quality=95)
     els = [el(1, "shop_sign", [50, 50, 90, 70], ocr_text="행복약국", ocr_conf=0.95),       # 작업 좌표 (scale 0.5)
-           el(2, "receipt", [120, 80, 160, 120], ocr_text="카페소소 TEL 010-0000-0000", ocr_conf=0.95)]
+           el(2, "receipt", [120, 80, 160, 120], ocr_text="카페소소 TEL 010-0000-0000", ocr_conf=0.95,
+              text_lines=[TextLine([[122, 90], [158, 90], [158, 98], [122, 98]], "카페소소 TEL 010-0000-0000", 0.95,
+                                   True, "pattern:phone_full")])]
     a = analyze(els, CFG, name).to_dict()
     a["image"] = {"original_file": f"{name}_original.jpg", "work_file": f"{name}_work.jpg", "scale": 0.5,
                   "work_size": [200, 150], "original_size": [400, 300], "mask_space": "work"}
@@ -295,7 +299,8 @@ def test_cli_run_outputs(tmp_path):
     assert r["requested"] == "erase" and r["applied"] == "erase" and len(r["crop_size"]) == 2
     assert rep["scores"]["after"] == {"location": 0.0, "identity": 0.0}
     rep2 = json.loads((out / "p2" / "report.json").read_text(encoding="utf-8"))
-    assert {e["applied"] for e in rep2["elements"]} == {"replace", "blur"}       # 추천 처리 그대로
+    # 추천 처리 그대로: 간판 = SD 빈 간판(replace), 영수증 = 민감한 줄만 지우기(erase). 블러는 기본값에서 빠짐
+    assert {(e["class"], e["applied"]) for e in rep2["elements"]} == {("shop_sign", "replace"), ("receipt", "erase")}
     assert (out / "p2" / "candidates").exists()
     lines = log.read_text(encoding="utf-8").splitlines()
     assert lines[0].startswith("== ") and "지우기 fake" in lines[0] and len(lines) == 3

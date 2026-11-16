@@ -53,11 +53,20 @@ for rep in sorted(Path(sys.argv[1]).glob("*/report.json")):
         print(f"== {r['image_id']}: 오류 {r['error']}"); continue
     b, a = r["scores"]["before"], r["scores"]["after"]
     sa = f"{a['location']:.1f} / {a['identity']:.1f}" if a else "재분석 없음"
-    print(f"== {r['image_id']}  위치/신원 {b['location']:.1f} / {b['identity']:.1f} → {sa}  ({r['seconds']}s, 재분석 {r['reanalysis_rounds']})")
+    t = r.get("tier_counts") or {}
+    k = (r["scores"] or {}).get("after_known")
+    nf = r.get("new_found") or []
+    print(f"== {r['image_id']}  위치/신원 {b['location']:.1f} / {b['identity']:.1f} → {sa}  ({r['seconds']}s, 재분석 {r['reanalysis_rounds']})"
+          f"  확정 {t.get('confirmed', 0)} 추정 {t.get('inferred', 0)} 약함 {t.get('weak', 0)}")
+    if nf:
+        print(f"  새로 발견 {len(nf)}: " + ", ".join(f"{n['class']}({n['tier']})" for n in nf)
+              + (f" → 제외 점수 {k['location']:.1f} / {k['identity']:.1f}" if k else ""))
+    tiers = r.get("tiers") or {}
     for e in r["elements"]:
         last = e["steps"][-1] if e["steps"] else {}
         why = "; ".join(s.get("reason", "") for s in e["steps"] if s.get("reason"))
-        print(f"  #{e['id']:>2} {e['class']:<16} {e['requested']:>8} → {e['applied']:<8} 시도 {e['attempts']} "
+        tag = {"confirmed": "확정", "inferred": "추정", "weak": "약함"}.get(e.get("tier") or tiers.get(str(e["id"]), ""), "-")
+        print(f"  #{e['id']:>2} {tag:<2} {e['class']:<16} {e['requested']:>8} → {e['applied']:<8} 시도 {e['attempts']} "
               f"crop {e.get('crop_size') or '-'} {('잔여 ' if e['residual'] else '')}{('| ' + why) if why else ''}"
               f"{(' | ' + e['note']) if e.get('note') else ''}")
 PY

@@ -199,7 +199,8 @@ def test_ocr_reading_order_and_mean_conf():
 
 def test_mask_rules(tmp_path):
     W, H = 200, 100
-    text = Element(1, "shop_sign", "grounding_dino", [10, 10, 90, 50], 0.6,
+    # 간판·판은 이제 판 통째로(bbox) → 글자 다각형 규칙은 줄 기록이 없는 문서류(예전 파일)로 확인
+    text = Element(1, "ticket", "grounding_dino", [10, 10, 90, 50], 0.6,
                    text_polygons=[[[20, 20], [60, 20], [60, 30], [20, 30]]])
     no_text = Element(2, "receipt", "grounding_dino", [100, 10, 150, 60], 0.6)
     face = Element(3, "face", "face", [150, 40, 190, 90], 0.9)
@@ -306,7 +307,7 @@ def test_end_to_end_with_fakes(tmp_path):
     for e in a["elements"]:
         assert e["mask"] and (d / e["mask"]).exists()
     by_cls = {e["class"]: e for e in a["elements"]}
-    assert by_cls["transit_sign"]["mask_type"] == "text"
+    assert by_cls["transit_sign"]["mask_type"] == "bbox"            # 판 통째로 (글자 다각형 아님)
     assert by_cls["face"]["mask_type"] == "ellipse"
     assert by_cls["window_view"]["action"] == "keep"
     assert by_cls["qr_code"]["qr_data"] == "hello"

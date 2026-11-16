@@ -20,8 +20,9 @@ from pg.config import load_config
 from pg.schema import Analysis, Element, load_elements
 from pg.score import analyze
 
-# 실행 순서. clip_confirm(OCR 뒤 '기타' 확인)은 config modules.clip_reclass를 따른다.
-STAGE_ORDER = ["gdino", "qr", "face", "scene", "clip_reclass", "ocr", "clip_confirm", "mask"]
+# 실행 순서. text_scan은 G-DINO가 놓친 글자 영역 후보 (CLIP이 클래스 결정, clip_reclass는 G-DINO 후보만 봄).
+# clip_confirm(OCR 뒤 '기타' 확인)은 config modules.clip_reclass를 따른다.
+STAGE_ORDER = ["gdino", "qr", "face", "scene", "text_scan", "clip_reclass", "ocr", "clip_confirm", "mask"]
 _MODULE_KEY = {"clip_confirm": "clip_reclass"}
 
 
@@ -82,13 +83,14 @@ def build_stages(cfg: dict[str, Any]) -> list[Stage]:
     from pg.detect.gdino import GDinoStage
     from pg.detect.qr import QrStage
     from pg.detect.scene import SceneStage
+    from pg.detect.text_scan import TextScanStage
     from pg.mask import MaskStage
     from pg.verify.clip_reclass import ClipConfirmStage, ClipReclassStage
     from pg.verify.ocr import OcrStage
 
     reclass = ClipReclassStage()
     made = {"gdino": GDinoStage(), "qr": QrStage(), "face": FaceStage(), "scene": SceneStage(),
-            "clip_reclass": reclass, "ocr": OcrStage(), "clip_confirm": ClipConfirmStage(reclass),
+            "text_scan": TextScanStage(), "clip_reclass": reclass, "ocr": OcrStage(), "clip_confirm": ClipConfirmStage(reclass),
             "mask": MaskStage()}
     return [made[k] for k in enabled_modules(cfg)]
 

@@ -83,8 +83,25 @@ def _font(cfg: dict[str, Any], size: int):
         return ImageFont.load_default(), False
 
 
+def _dashed(d: ImageDraw.ImageDraw, box, color, width: int, dash: int = 10, gap: int = 6) -> None:
+    x1, y1, x2, y2 = box
+    for ax, ay, bx, by in [(x1, y1, x2, y1), (x2, y1, x2, y2), (x2, y2, x1, y2), (x1, y2, x1, y1)]:
+        length = max(abs(bx - ax), abs(by - ay))
+        pos = 0.0
+        while length > 0 and pos < length:
+            e = min(pos + dash, length)
+            d.line([(ax + (bx - ax) * pos / length, ay + (by - ay) * pos / length),
+                    (ax + (bx - ax) * e / length, ay + (by - ay) * e / length)], fill=color, width=width)
+            pos += dash + gap
+
+
+NEW_COLOR = (0, 180, 230)          # 새로 발견: 하늘색 점선
+
+
 def draw_compare(before: np.ndarray, after: np.ndarray, scores_before: dict, scores_after: Optional[dict],
-                 cfg: dict[str, Any], out_path: Path) -> None:
+                 cfg: dict[str, Any], out_path: Path, scores_known: Optional[dict] = None,
+                 new_found: Optional[list[dict]] = None, tiers: Optional[dict[str, int]] = None) -> None:
+    """처리 전·후 나란히. 처리 후 쪽에 새로 발견 요소(하늘색 점선), 제목에 새로 발견 제외 점수와 등급별 개수."""
     width = int(((cfg.get("process", {}) or {}).get("output", {}) or {}).get("compare_width", 1600))
     half = width // 2
     b, a = Image.fromarray(before), Image.fromarray(after)
@@ -104,8 +121,22 @@ def draw_compare(before: np.ndarray, after: np.ndarray, scores_before: dict, sco
         return (f"{title_ko}  위치 {loc:.1f} / 신원 {ide:.1f}" if korean
                 else f"{title_en}  location {loc:.1f} / identity {ide:.1f}")
 
-    d.text((10, head // 4), label("처리 전", "BEFORE", scores_before), fill=(0, 0, 0), font=font)
-    d.text((half + 10, head // 4), label("처리 후", "AFTER", scores_after), fill=(0, 0, 0), font=font)
+    new_found = new_found or []
+    f = half / max(1, before.shape[1])
+    for n in new_found:
+        x1, y1, x2, y2 = n["bbox"]
+        _dashed(d, [half + x1 * f, head + y1 * f, half + x2 * f, head + y2 * f], NEW_COLOR, max(2, width // 400))
+    title_b = label("처리 전", "BEFORE", scores_before)
+    if tiers:
+        title_b += (f"  (확정 {tiers.get('confirmed', 0)} 추정 {tiers.get('inferred', 0)} 약함 {tiers.get('weak', 0)})"
+                    if korean else f"  (conf {tiers.get('confirmed', 0)} inf {tiers.get('inferred', 0)} weak {tiers.get('weak', 0)})")
+    title_a = label("처리 후", "AFTER", scores_after)
+    if scores_after and new_found and scores_known:
+        title_a += (f"  새로 발견 {len(new_found)} 제외 {scores_known.get('location', 0):.1f} / {scores_known.get('identity', 0):.1f}"
+                    if korean else f"  new {len(new_found)}, w/o new {scores_known.get('location', 0):.1f} / "
+                                   f"{scores_known.get('identity', 0):.1f}")
+    d.text((10, head // 4), title_b, fill=(0, 0, 0), font=font)
+    d.text((half + 10, head // 4), title_a, fill=(0, 0, 0), font=font)
     canvas.save(out_path)
 
 
@@ -130,7 +161,9 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
         q = int(((cfg.get("process", {}) or {}).get("output", {}) or {}).get("jpeg_quality", 95))
         Image.fromarray(res.image).save(out_dir / "safe.jpg", quality=q)       # 새로 저장 → 메타데이터 없음
         after = ({ax: s.score for ax, s in res.after.scores.items()} if res.after is not None else None)
-        draw_compare(ph.original, res.image, ph.scores_before, after, cfg, out_dir / "compare.png")
+        tiers = tier_counts(ph.elements, cfg)
+        draw_compare(ph.original, res.image, ph.scores_before, after, cfg, out_dir / "compare.png",
+                     scores_known=res.after_known, new_found=res.new_found, tiers=tiers)
 
         counts: dict[str, int] = {}
         for r in res.records:
@@ -138,7 +171,8 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
         summary.update(before=ph.scores_before, after=after, counts=counts, rounds=res.rounds,
                        retries=sum(max(0, r["attempts"] - 1) for r in res.records),
                        fallbacks=sum(1 for r in res.records if r["applied"] != r["action"]),
-                       residual=sum(1 for r in res.records if r["residual"]))
+                       residual=sum(1 for r in res.records if r["residual"]),
+                       tiers=tiers, new_found=len(res.new_found), after_known=res.after_known)
         report = {
             "image_id": ph.name, "source_dir": str(photo_dir), "scale": ph.scale,
             "original_size": [int(ph.original.shape[1]), int(ph.original.shape[0])],
@@ -146,7 +180,11 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
             "actions": {str(k): v for k, v in actions.items()},
             "elements": res.records,
             "kept": [e.id for e in ph.elements if actions.get(e.id) == "keep"],
-            "scores": {"before": ph.scores_before, "after": after},
+            "tiers": {str(e.id): tier_of(e, cfg) for e in ph.elements},
+            "tier_counts": tiers,
+            "review": [e.id for e in ph.elements if e.needs_review],
+            "scores": {"before": ph.scores_before, "after": after, "after_known": res.after_known},
+            "new_found": res.new_found,
             "reanalysis_rounds": res.rounds,
             "after_reasons": ({ax: s.top_reasons for ax, s in res.after.scores.items()} if res.after else None),
         }
@@ -160,6 +198,21 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
     return summary
 
 
+def tier_of(e: Element, cfg: dict[str, Any]) -> str:
+    if e.risk_tier:
+        return e.risk_tier
+    from pg.info import risk_tier                 # 예전 analysis.json: 그 자리에서 계산
+    return risk_tier(e, cfg)
+
+
+def tier_counts(elements: list[Element], cfg: dict[str, Any]) -> dict[str, int]:
+    c = {"confirmed": 0, "inferred": 0, "weak": 0}
+    for e in elements:
+        t = tier_of(e, cfg)
+        c[t] = c.get(t, 0) + 1
+    return c
+
+
 def log_line(s: dict[str, Any]) -> str:
     c = s.get("counts", {})
     counts = " ".join(f"{k} {c.get(k, 0)}" for k in ["blur", "erase", "replace", "fake_qr"])
@@ -170,9 +223,14 @@ def log_line(s: dict[str, Any]) -> str:
         sc = f"위치 {s['before']['location']:.1f}→? 신원 {s['before']['identity']:.1f}→? (재분석 없음)"
     else:
         sc = "점수 -"
+    if s.get("new_found") and s.get("after_known"):
+        k = s["after_known"]
+        sc += f" | 새로 발견 {s['new_found']} (제외 점수 위치 {k['location']:.1f} 신원 {k['identity']:.1f})"
+    t = s.get("tiers") or {}
+    tiers = f"확정 {t.get('confirmed', 0)} 추정 {t.get('inferred', 0)} 약함 {t.get('weak', 0)} | " if t else ""
     err = "; ".join(s["errors"]) if s["errors"] else "-"
     return (f"{s['name']} | 처리 {s.get('seconds', 0):.1f}s ({counts}) | 재분석 {s.get('rounds', 0)} "
-            f"재시도 {s.get('retries', 0)} 대체 {s.get('fallbacks', 0)} 잔여 {s.get('residual', 0)} | {sc} | 오류: {err}")
+            f"재시도 {s.get('retries', 0)} 대체 {s.get('fallbacks', 0)} 잔여 {s.get('residual', 0)} | {tiers}{sc} | 오류: {err}")
 
 
 def _append_log(log_path: Path, lines: list[str]) -> None:

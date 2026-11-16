@@ -51,7 +51,8 @@ def test_low_confidence_goes_to_review():
     # 탐지는 기준값을 넘지만 계수가 낮음: 0.32/0.5 * 0.55/0.9 ≈ 0.39 < 0.40
     a = analyze([el(1, "shop_sign", "행복약국", det=0.32, ocr=0.55)], CFG)
     assert a.review == [1]
-    assert a.elements[0].action == "review"
+    # 예전 action "review" → 이제 등급 weak(추천 keep) + 확인 필요 표시
+    assert a.elements[0].action == "keep" and a.elements[0].needs_review and a.elements[0].risk_tier == "weak"
     assert a.scores["location"].score == 0.0
 
 
@@ -63,7 +64,7 @@ def test_below_threshold_ignored():
 def test_id_document_is_critical():
     a = analyze([el(1, "id_document", det=0.8)], CFG)
     assert a.scores["identity"].score == pytest.approx(95.0, abs=0.1)
-    assert a.elements[0].level == "red" and a.elements[0].action == "blur"
+    assert a.elements[0].level == "red" and a.elements[0].action == "replace"     # 신분증은 카드 전체 SD 교체
 
 
 def test_card_number_luhn_drives_identity():

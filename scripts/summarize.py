@@ -1,4 +1,7 @@
-"""analyze 결과 폴더 요약: 사진마다 점수, 요소별 표, 근거, 제외 사유. <결과폴더>/summary.txt 로도 저장.
+"""analyze 결과 폴더 요약: 사진마다 점수, 요소별 표(등급 포함), 근거, 제외 사유. <결과폴더>/summary.txt 로도 저장.
+
+등급: [확정] 글자에서 정보가 읽힘 / [추정·확인] CLIP 동의 + 못 읽음(처리 제안, 확인 필요) / [약한] 처리 안 함
+표시: (거울) 좌우로 뒤집어 읽음, (scan) 글자 위치 찾기로 찾은 후보, 민감 n = 문서에서 지울 민감한 줄 수
 
     python scripts/summarize.py outputs/smoke_1116_1500
     python scripts/summarize.py outputs/smoke_1116_1500 --full     # ocr_text 전부
@@ -22,6 +25,9 @@ def _agree(v) -> str:
     return "-" if v is None else ("O" if v else "X")
 
 
+TIER_KO = {"confirmed": "[확정]", "inferred": "[추정·확인]", "weak": "[약한]", "": "[-]"}
+
+
 def _reasons(rs: list[dict]) -> str:
     return ", ".join(f"{r['type']}({_short(str(r['value']), 20)}) p={r['p']}" for r in rs) or "-"
 
@@ -33,15 +39,29 @@ def summarize_photo(photo_dir: Path, full: bool = False) -> list[str]:
     out = [f"== {photo_dir.name} ==  위치 {sc['location']['score']:.1f} [{sc['location']['band']}]"
            f"  신원 {sc['identity']['score']:.1f} [{sc['identity']['band']}]"]
     reclassified = (a.get("run", {}) or {}).get("reclassified", {}) or {}
-    out.append(f"  {'#':>3} {'class':<16} {'det':>5} {'clip_label':<14} {'agree':<5} "
+    tiers = {}
+    for e in a["elements"]:
+        tiers[e.get("risk_tier", "")] = tiers.get(e.get("risk_tier", ""), 0) + 1
+    out.append(f"  등급: 확정 {tiers.get('confirmed', 0)} / 추정·확인 {tiers.get('inferred', 0)} / 약한 {tiers.get('weak', 0)}")
+    out.append(f"  {'#':>3} {'등급':<9} {'class':<16} {'det':>5} {'clip_label':<14} {'agree':<5} "
                f"{'위치':>5} {'신원':>5} {'처리':<7} ocr_text")
     for e in a["elements"]:
         c = e.get("contribution", {})
         rc = reclassified.get(str(e["id"]))
         cls = f"{rc[0]}→{e['class']}" if rc else e["class"]          # CLIP이 바꿨으면 원래→바뀐
-        out.append(f"  {e['id']:>3} {cls:<16} {e.get('det_conf', 0):>5.2f} {e.get('clip_label') or '-':<14} "
+        marks = []
+        if e.get("ocr_mirrored"):
+            marks.append("(거울)")
+        if e.get("source") == "text_scan":
+            marks.append("(scan)")
+        n_sens = sum(1 for l in e.get("text_lines", []) or [] if l.get("sensitive"))
+        if n_sens:
+            marks.append(f"민감 {n_sens}")
+        mark = (" ".join(marks) + " ") if marks else ""
+        out.append(f"  {e['id']:>3} {TIER_KO.get(e.get('risk_tier', ''), '[-]'):<9} {cls:<16} {e.get('det_conf', 0):>5.2f} "
+                   f"{e.get('clip_label') or '-':<14} "
                    f"{_agree(e.get('clip_agree')):<5} {c.get('location', 0):>5.1f} {c.get('identity', 0):>5.1f} "
-                   f"{e.get('action', ''):<7} {_short(e.get('ocr_text', ''), n)}")
+                   f"{e.get('action', ''):<7} {mark}{_short(e.get('ocr_text', ''), n)}")
     out.append(f"  신원 근거: {_reasons(sc['identity'].get('top_reasons', []))}")
     out.append(f"  위치 근거: {_reasons(sc['location'].get('top_reasons', []))}")
     rej_path = photo_dir / "rejected.json"

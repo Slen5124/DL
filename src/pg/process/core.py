@@ -3,12 +3,15 @@
 run_with_qa(original, elements, actions, scale, cfg, engines)
   - original: 원본 해상도 RGB (H,W,3) uint8, elements: 2단계 요소(작업 사본 좌표), scale: 작업/원본 비율
   - 요소마다 '재시도 사다리'의 현재 단계로 처리 → 합성 → 사진 전체 재분석 → 다시 잡힌 요소만 다음 단계로
-  - 재시도 사다리 (각 단계에서 후보가 영역 OCR 검사에 모두 탈락하면 바로 다음 단계로)
-      replace: 시드 묶음 1 → 시드 묶음 2 → (마스크 넓혀서) LaMa 지우기 → 블러
-      erase:   지우기 → 넓혀서 지우기 → 더 넓혀서 지우기 → 블러
+  - 재시도 사다리 (각 단계에서 후보가 가짜 글자 검사·영역 OCR 검사에 모두 탈락하면 바로 다음 단계로)
+      replace: 시드 묶음 1 → 시드 묶음 2 → (마스크 넓혀서) LaMa 지우기 → 블러   (마스크 = 상자 전체)
+      replace(얼굴): 시드 묶음 1 → 시드 묶음 2 → 블러   (원본 짧은 변 faces.replace_min_px 미만이면 바로 블러)
+      erase:   지우기 → 넓혀서 지우기 → 더 넓혀서 지우기 → 블러   (판은 통째로, 문서는 민감한 줄)
       blur:    블러 → 강도 2배
       fake_qr: 가짜 QR → 블러 (꼭짓점을 못 찾으면 바로 블러)
   - 재분석은 최대 qa.max_attempts 번. 그래도 다시 잡히는 요소는 블러로 바꾸고 마지막으로 한 번 더 재분석해 최종 점수.
+  - 재분석에서 처리한 곳·원래 요소와 겹치지 않는 새 요소(확정·추정)는 '새로 발견'으로 기록만 (처리 안 함).
+    점수는 두 가지: after(전부), after_known(새로 발견 제외)
 """
 from __future__ import annotations
 
@@ -23,7 +26,8 @@ from pg.process.masks import Box, Patch, composite, mask_box, original_mask, sca
 from pg.process.ops import (CornerFinder, EraseEngine, QrMaker, ReplaceEngine, batch_seeds, blur_patch,
                             erase_patch, fake_qr_patch, find_qr_corners, make_erase_engine, make_qr_image,
                             make_replace_engine, replace_candidates)
-from pg.process.qa import OcrEngine, check_patches, choose_candidate, recaptured, seam_score
+from pg.process.qa import (OcrEngine, TextDetEngine, check_fake_text, check_patches, choose_candidate,
+                           find_new, recaptured, seam_score)
 from pg.schema import Analysis, Element
 
 VALID_ACTIONS = {"keep", "blur", "erase", "replace", "fake_qr"}
@@ -32,6 +36,7 @@ LADDERS: dict[str, list[tuple[str, float]]] = {
     "erase": [("erase", 0), ("erase", 1), ("erase", 2), ("blur", 1.0)],
     "blur": [("blur", 1.0), ("blur", 2.0)],
     "fake_qr": [("fake_qr", 0), ("blur", 1.0)],
+    "replace_face": [("replace", 0), ("replace", 1), ("blur", 1.0)],
 }
 METHOD_ORDER = {"blur": 0, "fake_qr": 0, "erase": 1, "replace": 2}   # 겹치면 나중 처리가 위에
 
@@ -54,6 +59,7 @@ class Engines:
     corners: CornerFinder = find_qr_corners
     qr_image: QrMaker = make_qr_image
     erase_status: str = ""
+    text_det: Optional[TextDetEngine] = None      # None이면 가짜 글자 검사 생략
 
 
 def default_reanalyzer(cfg: dict[str, Any]) -> Reanalyzer:
@@ -73,18 +79,20 @@ def default_reanalyzer(cfg: dict[str, Any]) -> Reanalyzer:
         if not stages:
             stages.extend(build_stages(cfg))
         sr = run_stages(prep.work_path, stages, cfg)
-        return analyze(sr.elements, cfg, "reeval"), prep.scale
+        return analyze(sr.elements, cfg, "reeval", scale=prep.scale), prep.scale
     return run
 
 
 def default_engines(cfg: dict[str, Any]) -> Engines:
     """실제 엔진. 모델은 처음 쓸 때 로드된다."""
-    from pg.models import paddle_ocr_batch
+    from pg.models import paddle_ocr_batch, text_det_batch
     erase, status = make_erase_engine(cfg)
     ocr_cfg = cfg.get("ocr", {}) or {}
     reanalyze = default_reanalyzer(cfg) if _qa(cfg).get("reanalyze", True) else None
+    fake = (_qa(cfg).get("fake_text", {}) or {}).get("enabled", True)
     return Engines(erase=erase, replace=make_replace_engine(cfg), ocr=lambda crops: paddle_ocr_batch(crops, ocr_cfg),
-                   reanalyze=reanalyze, erase_status=status)
+                   reanalyze=reanalyze, erase_status=status,
+                   text_det=(lambda imgs: text_det_batch(imgs, ocr_cfg)) if fake else None)
 
 
 # ---------------- 처리 선택 ----------------
@@ -125,14 +133,22 @@ class ElementState:
 
     @property
     def ladder(self) -> list[tuple[str, float]]:
+        if self.action == "replace" and self.e.cls == "face":
+            return LADDERS["replace_face"]
         return LADDERS[self.action]
+
+    @property
+    def region(self) -> Optional[str]:
+        """전체 교체(replace)는 상자 전체 마스크 (사다리 아래 LaMa·블러도 같은 영역). 얼굴은 타원 그대로."""
+        return "whole" if self.action == "replace" and self.e.cls != "face" else None
 
     @property
     def method(self) -> str:
         return self.ladder[min(self.step, len(self.ladder) - 1)][0]
 
     def record(self) -> dict[str, Any]:
-        return {"id": self.e.id, "class": self.e.cls, "requested": self.requested, "action": self.action,
+        return {"id": self.e.id, "class": self.e.cls, "tier": self.e.risk_tier, "source": self.e.source,
+                "requested": self.requested, "action": self.action,
                 "applied": self.method if self.patch is not None else "none", "attempts": len(self.steps),
                 "steps": self.steps, "crop_size": self.crop_size, "residual": self.residual, "note": self.note}
 
@@ -153,8 +169,8 @@ def compute_step(st: ElementState, img: np.ndarray, scale: float, cfg: dict[str,
     H, W = img.shape[:2]
     step_dilate = int(_qa(cfg).get("dilate_step", 8))
     extra = int(param) * step_dilate if method == "erase" else 0
-    m, _ = original_mask(st.e, (W, H), scale, cfg, extra=extra)
-    log: dict[str, Any] = {"step": st.step + 1, "method": method}
+    m, mtype = original_mask(st.e, (W, H), scale, cfg, extra=extra, region=st.region)
+    log: dict[str, Any] = {"step": st.step + 1, "method": method, "mask": mtype}
     if method == "erase":
         log["dilate_extra"] = extra
     if method == "blur":
@@ -178,19 +194,36 @@ def compute_step(st: ElementState, img: np.ndarray, scale: float, cfg: dict[str,
         seeds = batch_seeds(cfg, int(param))
         log["seeds"] = seeds
         cands, st.crop_size = replace_candidates(img, m, st.e.cls, eng.replace, cfg, seeds)
-        checks = (check_patches(img, m, [c.patch for c in cands], eng.ocr, cfg) if eng.ocr is not None
+        from pg.process.qa import FakeTextCheck, RegionCheck
+        patches = [c.patch for c in cands]
+        fakes = [FakeTextCheck(False)] * len(cands)
+        if eng.text_det is not None:
+            try:
+                fakes = check_fake_text(img, m, patches, eng.text_det, cfg)
+            except Exception as ex:           # 글자 위치 찾기 실패 → 검사 없이 진행 (영역 OCR 검사는 그대로)
+                log["fake_text_error"] = " ".join(f"{type(ex).__name__}: {ex}".split())[:200]
+        checks = (check_patches(img, m, patches, eng.ocr, cfg) if eng.ocr is not None
                   else [None] * len(cands))
-        from pg.process.qa import RegionCheck
-        scored = [(c, chk or RegionCheck(False), seam_score(img, m, c.patch), c.black)
-                  for c, chk in zip(cands, checks)]
+        scored = []
+        for c, chk, fk in zip(cands, checks, fakes):
+            chk = chk or RegionCheck(False)
+            merged = RegionCheck(chk.fail or fk.fail, chk.residual, chk.texts)
+            scored.append((c, merged, seam_score(img, m, c.patch), c.black))
         chosen = choose_candidate(scored)
-        log["candidates"] = [{"seed": c.seed, "black": c.black, "ocr_fail": chk.fail,
-                              "residual": round(chk.residual, 3), "seam": round(seam, 2)}
-                             for c, chk, seam, _ in scored]
+        log["candidates"] = [{"seed": c.seed, "black": c.black, "ocr_fail": chk.fail, "fake_text": fk.fail,
+                              "fake_area": round(fk.area_sum, 4), "residual": round(chk.residual, 3),
+                              "seam": round(seam, 2)}
+                             for (c, _, seam, _), chk, fk in zip(scored, [x or RegionCheck(False) for x in checks], fakes)]
         _save_candidates(cand_dir, st, cands, chosen)
         if chosen is None:
             n_black = sum(1 for *_, b in scored if b)
-            reason = "후보 전부 탈락" + (f" (검은 이미지 {n_black})" if n_black else " (영역 OCR에 글자 남음)")
+            n_fake = sum(1 for fk in fakes if fk.fail)
+            why = []
+            if n_black:
+                why.append(f"검은 이미지 {n_black}")
+            if n_fake:
+                why.append(f"가짜 글자 {n_fake}")
+            reason = "후보 전부 탈락 (" + (", ".join(why) or "영역 OCR에 글자 남음") + ")"
         else:
             patch = cands[chosen].patch
             log["chosen_seed"] = cands[chosen].seed
@@ -238,6 +271,8 @@ class ProcessResult:
     rounds: int = 0
     after: Optional[Analysis] = None
     warnings: list[str] = field(default_factory=list)
+    new_found: list[dict] = field(default_factory=list)       # 재분석에서 새로 발견 (기록만)
+    after_known: Optional[dict[str, float]] = None             # 새로 발견을 뺀 처리 후 점수
 
 
 def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int, str], scale: float,
@@ -246,10 +281,26 @@ def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int
                 requested: Optional[dict[int, str]] = None) -> ProcessResult:
     """actions: resolve_actions로 정리된 요소별 처리, requested: 사용자가 요청한 원래 값(기록용)."""
     notes, requested = notes or {}, requested or {}
-    states = [ElementState(e, requested.get(e.id, actions.get(e.id, "keep")), actions.get(e.id, "keep"),
-                           notes.get(e.id, ""))
-              for e in elements if actions.get(e.id, "keep") != "keep" and (e.bbox or e.text_polygons)]
+    face_min = float((cfg.get("faces", {}) or {}).get("replace_min_px", 96))
+    states = []
+    for e in elements:
+        act = actions.get(e.id, "keep")
+        if act == "keep" or not (e.bbox or e.text_polygons):
+            continue
+        note = notes.get(e.id, "")
+        if e.cls == "face" and act == "replace" and e.bbox:
+            short = min(e.bbox[2] - e.bbox[0], e.bbox[3] - e.bbox[1]) / (scale or 1.0)
+            if short < face_min:
+                act = "blur"
+                note = (note + "; " if note else "") + f"얼굴 짧은 변 {short:.0f}px < {face_min:.0f}px → 블러"
+        states.append(ElementState(e, requested.get(e.id, act), act, note))
     max_rounds = int(_qa(cfg).get("max_attempts", 3))
+    last_scale = [scale]
+
+    def reeval(im: np.ndarray, r: int) -> tuple[Analysis, float]:
+        a, sc = engines.reanalyze(im, (workdir or Path(".")) / f"round{r}")
+        last_scale[0] = sc
+        return a, sc
     workdir = workdir or Path(".")
     rounds, after = 0, None
 
@@ -260,12 +311,14 @@ def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int
         if engines.reanalyze is None or not states:
             if engines.reanalyze is not None:
                 rounds += 1
-                after, _ = engines.reanalyze(img, workdir / f"round{rounds}")
+                after, _ = reeval(img, rounds)
             break
         rounds += 1
-        after, new_scale = engines.reanalyze(img, workdir / f"round{rounds}")
+        after, new_scale = reeval(img, rounds)
         boxes = {st.e.id: st.box for st in states if st.box is not None and st.patch is not None}
-        hit = recaptured(boxes, after.elements, new_scale, cfg)
+        # 새 얼굴로 바꾼 자리에서 얼굴이 다시 잡히는 것은 의도한 결과
+        skip = {st.e.id: {"face"} for st in states if st.e.cls == "face" and st.method == "replace"}
+        hit = recaptured(boxes, after.elements, new_scale, cfg, skip=skip)
         for st in states:
             if st.steps:
                 st.steps[-1]["reanalysis"] = ("다시 잡힘: " + ", ".join(hit[st.e.id])) if st.e.id in hit else "통과"
@@ -288,7 +341,7 @@ def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int
                     ensure_patch(st, original, scale, cfg, engines, cand_dir)
                 img = compose(original, states)
                 rounds += 1
-                after, _ = engines.reanalyze(img, workdir / f"round{rounds}")
+                after, _ = reeval(img, rounds)
             break
         for st in states:                             # 다시 잡힌 요소만 다음 단계로
             if st.e.id in hit:
@@ -297,4 +350,10 @@ def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int
                 else:
                     st.residual = True
 
-    return ProcessResult(img, [st.record() for st in states], rounds, after)
+    res = ProcessResult(img, [st.record() for st in states], rounds, after)
+    if after is not None:
+        from pg.score import scores_excluding
+        boxes = {st.e.id: st.box for st in states if st.box is not None}
+        res.new_found = find_new(after.elements, last_scale[0], boxes, elements, scale, cfg)
+        res.after_known = scores_excluding(after.elements, cfg, {n["id"] for n in res.new_found})
+    return res

@@ -9,8 +9,10 @@
     <이름>_original.jpg  원본 해상도 사본 (메타데이터 없음) — 3단계 합성용
     elements.json        요소 목록 (python -m pg.pipeline --elements 로 다시 점수 계산 가능)
     analysis.json        점수 결과 + image(크기·축소 비율·좌표 기준) + run(단계 시간·오류)
+                         + choices(요소별 등급·기본 처리·허용 처리·확인 필요 — 4단계 화면이 그대로 씀)
     rejected.json        CLIP이 '기타'로 뺀 후보 (reason: clip_other_sure | clip_other_no_info)
-    overlay.png          요소 색·번호·클래스 표시 (제외 후보는 회색 점선)
+    overlay.png          요소 색·번호·클래스 표시. 확정 = 실선(기여도 색), 추정 = 주황 점선 [INF?],
+                         약한 후보 = 회색 가는 실선 [weak], 제외 후보 = 회색 점선. 거울 글자는 MIRROR, text_scan은 (scan)
     masks/               요소별 마스크 PNG (작업 사본 크기)
     errors.txt           오류가 있을 때만, 자세한 내용
 원본 사진은 읽기만 한다.
@@ -36,6 +38,8 @@ from pg.score import analyze
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}
 LEVEL_COLORS = {"red": (230, 40, 40), "orange": (245, 140, 0), "yellow": (235, 200, 0), "none": (150, 150, 150)}
 REJECT_COLOR = (128, 128, 128)
+INFERRED_COLOR = (245, 140, 0)
+WEAK_COLOR = (160, 160, 160)
 DEFAULT_LOG = Path("outputs") / "run_log.txt"
 
 
@@ -113,8 +117,15 @@ def draw_overlay(work_path: Path, elements: list[Element], rejected: list[dict],
 
     banner_y = H - 4
     for e in elements:
+        tier = e.risk_tier or "confirmed"
         color = LEVEL_COLORS.get(e.level, LEVEL_COLORS["none"])
-        text = f"#{e.id} {e.cls} {e.det_conf:.2f}"
+        if tier == "inferred":
+            color = INFERRED_COLOR
+        elif tier == "weak":
+            color = WEAK_COLOR
+        tag = {"inferred": " [INF?]", "weak": " [weak]"}.get(tier, "")
+        text = (f"#{e.id} {e.cls} {e.det_conf:.2f}{tag}" + (" MIRROR" if e.ocr_mirrored else "")
+                + (" (scan)" if e.source == "text_scan" else ""))
         if e.cls == "window_view":                       # 사진 전체라 상자 대신 왼쪽 아래 글자
             _label(draw, (4, banner_y), text, color, font)
             banner_y -= font.size + 10 if hasattr(font, "size") else 24
@@ -124,7 +135,10 @@ def draw_overlay(work_path: Path, elements: list[Element], rejected: list[dict],
             if len(pts) >= 2:
                 draw.line(pts + [pts[0]], fill=color, width=1)
         if e.bbox:
-            draw.rectangle(e.bbox, outline=color, width=lw)
+            if tier == "inferred":
+                _dashed_rect(draw, e.bbox, color, lw)
+            else:
+                draw.rectangle(e.bbox, outline=color, width=1 if tier == "weak" else lw)
             _label(draw, (e.bbox[0], e.bbox[1]), text, color, font)
     img.save(out_path)
 
@@ -157,7 +171,7 @@ def process_one(src: Path, photo_dir: Path, stages: list[Stage], cfg: dict[str, 
     summary["errors"] += run.errors
 
     t1 = time.perf_counter()
-    a = analyze(run.elements, cfg, image_id=photo_dir.name)
+    a = analyze(run.elements, cfg, image_id=photo_dir.name, scale=prep.scale)
     summary["timings"]["score"] = round(time.perf_counter() - t1, 3)
 
     with Image.open(prep.work_path) as im:
@@ -175,6 +189,10 @@ def process_one(src: Path, photo_dir: Path, stages: list[Stage], cfg: dict[str, 
         "note": "bbox·text_polygons·마스크는 작업 사본 기준. 3단계에서 원본 크기로 키워 쓴다 (÷ scale).",
         "gps_found": prep.gps is not None,          # 좌표 값은 결과 파일에 남기지 않음
     }
+    allowed = (cfg.get("actions", {}) or {}).get("allowed", {}) or {}
+    d["choices"] = {str(e.id): {"tier": e.risk_tier, "default": e.action,
+                                "allowed": list(allowed.get(e.cls, ["keep", "blur"])), "review": e.needs_review}
+                    for e in a.elements}
     d["run"] = {"timings": summary["timings"], "errors": run.errors, "warnings": run.warnings, "notes": run.notes,
                 "n_rejected": len(run.rejected),
                 "reclassified": {str(k): v for k, v in run.reclassified.items()}}   # CLIP 재분류 원래→바뀐
@@ -192,7 +210,10 @@ def process_one(src: Path, photo_dir: Path, stages: list[Stage], cfg: dict[str, 
     if run.tracebacks:
         (photo_dir / "errors.txt").write_text("\n".join(run.tracebacks), encoding="utf-8")
 
-    summary.update(n_elements=len(a.elements), n_rejected=len(run.rejected), warnings=run.warnings,
+    tiers = {"confirmed": 0, "inferred": 0, "weak": 0}
+    for e in a.elements:
+        tiers[e.risk_tier] = tiers.get(e.risk_tier, 0) + 1
+    summary.update(n_elements=len(a.elements), n_rejected=len(run.rejected), warnings=run.warnings, tiers=tiers,
                    notes=run.notes,
                    scores={ax: s.score for ax, s in a.scores.items()})
     return summary
@@ -204,7 +225,9 @@ def log_line(s: dict[str, Any]) -> str:
     notes = (" | " + ", ".join(s["notes"])) if s.get("notes") else ""
     warn = (" | 경고: " + "; ".join(s["warnings"])) if s.get("warnings") else ""
     err = "; ".join(s["errors"]) if s["errors"] else "-"
-    return (f"{s['name']} | {_fmt_timings(s['timings'])} | 요소 {s['n_elements']} (제외 {s['n_rejected']}) | "
+    t = s.get("tiers") or {}
+    tiers = f" 확정 {t.get('confirmed', 0)} 추정 {t.get('inferred', 0)} 약함 {t.get('weak', 0)}" if t else ""
+    return (f"{s['name']} | {_fmt_timings(s['timings'])} | 요소 {s['n_elements']} (제외 {s['n_rejected']}){tiers} | "
             f"{score}{notes}{warn} | 오류: {err}")
 
 

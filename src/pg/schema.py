@@ -19,7 +19,8 @@ GDINO_CLASSES = [
 MODULE_CLASSES = ["qr_code", "face", "window_view"]
 ALL_CLASSES = GDINO_CLASSES + MODULE_CLASSES
 
-SOURCES = ["grounding_dino", "qr", "face", "scene", "manual"]
+SOURCES = ["grounding_dino", "qr", "face", "scene", "text_scan", "manual"]   # text_scan: 글자 위치 찾기로 찾은 후보
+RISK_TIERS = ["confirmed", "inferred", "weak"]   # 확정 위험 / 추정 위험(확인 필요) / 약한 후보
 ACTIONS = ["keep", "erase", "replace", "blur", "fake_qr", "review"]
 AXES = ["location", "identity"]
 
@@ -30,6 +31,18 @@ class PatternHit:
     type: str
     value: str
     raw: str = ""
+
+
+@dataclass
+class TextLine:
+    """OCR 줄 하나 (작업 사본 좌표). 글자를 못 읽은 줄도 남긴다(text="", conf=0).
+    sensitive: 문서 처리 때 지울 민감한 줄인지
+    reason: 그 이유 (pattern:종류 | store | digits | unread | card_digits | card_name)"""
+    polygon: list[list[float]]
+    text: str = ""
+    conf: float = 0.0
+    sensitive: bool = False
+    reason: str = ""
 
 
 @dataclass
@@ -45,6 +58,8 @@ class Element:
     ocr_conf: float = 0.0
     patterns: list[PatternHit] = field(default_factory=list)
     text_polygons: list[list[list[float]]] = field(default_factory=list)
+    text_lines: list[TextLine] = field(default_factory=list)   # 줄 단위 기록 (못 읽은 줄 포함). 예전 파일은 빈 목록
+    ocr_mirrored: bool = False                   # 좌우로 뒤집어 읽은 결과를 씀 (거울 속 글자). 예전 파일은 False
     qr_data: str = ""                            # QR 해독 결과
     # 3단계 CLIP
     clip_label: str = ""
@@ -58,6 +73,8 @@ class Element:
     contribution: dict[str, float] = field(default_factory=lambda: {"location": 0.0, "identity": 0.0})
     level: str = "none"                          # red | orange | yellow | none
     needs_review: bool = False
+    # 후보 등급: confirmed(확정) | inferred(추정, 확인 필요) | weak(약한 후보). 예전 파일은 "" → info.risk_tier로 계산
+    risk_tier: str = ""
     # 7단계 선택
     action: str = "keep"
 
@@ -71,6 +88,7 @@ class Element:
         d = dict(d)
         d["cls"] = d.pop("class")
         d["patterns"] = [PatternHit(**p) for p in d.get("patterns", [])]
+        d["text_lines"] = [l if isinstance(l, TextLine) else TextLine(**l) for l in d.get("text_lines", []) or []]
         return cls(**d)
 
 

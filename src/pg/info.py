@@ -7,6 +7,8 @@
 - 계수가 review_below보다 낮으면 점수에서 빼고 '확인 필요'로 표시
 - 같은 (type, value)는 하나로 합치고 근거 요소 id를 모은다
 - 이름 + (전화 or 소속)이 있으면 name_combo 항목을 추가 (점수에서 대체 처리)
+- 후보 등급(risk_tier): confirmed(읽어서 정보가 나옴) / inferred(CLIP 동의 + 못 읽음 → config inferred_info로
+  클래스별 정보 항목, 값 "inferred:{id}", 확신도 = 탐지 계수) / weak(나머지, 점수 없음)
 """
 from __future__ import annotations
 
@@ -31,6 +33,8 @@ PATTERN_TO_INFO = {
     "boarding_pass": "critical_id",
     "booking_ref": "booking_ref",
     "name": "name",
+    "card_masked": "card_masked",
+    "business_no": "neighborhood_clue",          # 값은 "bizno:번호" (가게 번호라 신원이 아니라 위치 단서)
 }
 
 # 글자가 읽히면 그 자체로 동네 단서가 되는 클래스 (상호, 정류장, 약국·병원, 가게 지점)
@@ -224,6 +228,8 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
                 item = phone_info(p, e, cfg, text_conf)
                 if item:
                     out.append(item)
+            elif p.type == "business_no":
+                out.append(("neighborhood_clue", "bizno:" + p.value, text_conf))
             elif p.type in PATTERN_TO_INFO and p.type != "boarding_pass":
                 out.append((PATTERN_TO_INFO[p.type], p.value, text_conf))
 
@@ -247,6 +253,12 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
                 clue = e.ocr_text if is_place_text(e.ocr_text, cfg, e) else None
             if clue:
                 out.append(("neighborhood_clue", "text:" + _compact(clue), text_conf))
+    # 영어 건물·상호 이름 → 약한 동네 단서 (다른 동네 단서가 없을 때만)
+    if (readable and e.cls in EN_NAME_CLASSES and e.clip_agree is True
+            and not any(t in ("neighborhood_clue", "exact_address") for t, _, _ in out)):
+        name = en_place_name(e.ocr_text, cfg)
+        if name:
+            out.append(("weak_clue", "en:" + _compact(name.upper()), text_conf))
     # 동·호수 글자 대체: 이 요소에서 다른 패턴(번호판·전화·주소 등)이 하나도 안 나왔을 때만
     if (readable and e.cls == "apt_unit" and not pats and "unit_number" not in found_types
             and looks_like_unit(e.ocr_text)):
@@ -267,10 +279,94 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
     return one_clue_per_element(out)
 
 
+EN_NAME_CLASSES = {"shop_sign", "address_sign"}
+_EN_WORD = re.compile(r"[A-Z][A-Za-z0-9&'.\-]*")
+
+
+def en_place_name(text: str, cfg: dict[str, Any]) -> str | None:
+    """영어 건물·상호 이름: 글자 전체가 대문자로 시작하는 영어 단어 1~3개(문자 3개 이상).
+    단어가 전부 en_place_stopwords(OPEN, CAFE …)이면 아님."""
+    words = text.split()
+    if not 1 <= len(words) <= 3 or not all(_EN_WORD.fullmatch(w) for w in words):
+        return None
+    if len(re.findall(r"[A-Za-z]", text)) < 3:
+        return None
+    stop = {str(w).upper() for w in _pcfg(cfg).get("en_place_stopwords", []) or []}
+    if all(w.upper().strip(".'&-") in stop for w in words):
+        return None
+    return " ".join(words)
+
+
+# ---------------- 후보 등급 ----------------
+
+CLASS_ONLY_PREFIXES = ("id_document:", "badge:", "assumed:")     # 글자를 읽지 않아도 클래스만으로 생기는 정보
+
+
+def _icfg(cfg: dict[str, Any]) -> dict[str, Any]:
+    return cfg.get("inferred", {}) or {}
+
+
+def read_chars(e: Element, cfg: dict[str, Any]) -> int:
+    """읽힌 글자(한글·영문·숫자) 수. OCR 확신도가 ocr_min 미만이면 0."""
+    if not is_readable(e, cfg):
+        return 0
+    return len(re.findall(r"[가-힣A-Za-z0-9]", e.ocr_text))
+
+
+def is_read(e: Element, cfg: dict[str, Any]) -> bool:
+    """'읽음' = (다시 읽기 뒤) 읽힌 글자가 inferred.min_chars(2) 이상이고 확신도 기준 이상."""
+    return read_chars(e, cfg) >= int(_icfg(cfg).get("min_chars", 2))
+
+
+def big_enough(e: Element, cfg: dict[str, Any]) -> bool:
+    if not e.bbox:
+        return False
+    x1, y1, x2, y2 = e.bbox
+    return min(x2 - x1, y2 - y1) >= float(_icfg(cfg).get("min_short_side", 16))
+
+
+def inferred_eligible(e: Element, cfg: dict[str, Any]) -> bool:
+    """추정 위험이 될 수 있는 요소: CLIP 동의 + 대상 클래스 + 크기. text_scan 후보는 제외
+    (글자가 있어서 찾은 후보라 '읽어서 정보가 나오면 confirmed, 아니면 weak')."""
+    return (e.source != "text_scan" and e.clip_agree is True
+            and e.cls in (_icfg(cfg).get("classes", []) or []) and big_enough(e, cfg))
+
+
+def risk_tier(e: Element, cfg: dict[str, Any]) -> str:
+    """confirmed | inferred | weak."""
+    if not is_detected(e, cfg):
+        return "weak"
+    rb = cfg["confidence"]["review_below"]
+    base = element_info(e, cfg)
+    scored = [x for x in base if x[2] >= rb]
+    if e.cls in ("face", "window_view"):
+        return "confirmed" if scored else "weak"
+    if e.cls == "qr_code":
+        if scored:
+            return "confirmed"
+        return "inferred" if (not e.qr_data and big_enough(e, cfg)) else "weak"
+    if any(not v.startswith(CLASS_ONLY_PREFIXES) for _, v, _ in scored):
+        return "confirmed"                           # 글자·QR에서 정보가 읽힘
+    if inferred_eligible(e, cfg) and (not is_read(e, cfg) or (base and not scored)):
+        return "inferred"                            # 못 읽음, 또는 읽은 정보가 모두 확신도 미달
+    if scored:
+        return "confirmed"                           # 클래스만으로 생긴 정보 (CLIP을 안 돌린 예전 결과 등)
+    return "weak"
+
+
+def inferred_items(e: Element, cfg: dict[str, Any], have: set[str]) -> list[tuple[str, str, float]]:
+    """추정 위험 요소의 정보 항목 (이미 나온 종류는 빼고). 확신도 계수 = 탐지 계수."""
+    types = ((cfg.get("inferred_info", {}) or {}).get(e.cls, []) or [])
+    det = det_factor(e, cfg)
+    return [(t, f"inferred:{e.id}", det) for t in types if t not in have]
+
+
 def one_clue_per_element(out: list[tuple[str, str, float]]) -> list[tuple[str, str, float]]:
     """한 요소에서 나온 neighborhood_clue는 하나만 (간판의 상호명과 전화번호가 위치 점수를 두 번 올리지 않게).
     확신도가 가장 높은 것, 같으면 상호명 글자(text:) 쪽. 다른 요소의 단서끼리는 따로 센다."""
     clues = [x for x in out if x[0] == "neighborhood_clue"]
+    if clues:                                       # 동네 단서가 있으면 약한 단서는 뺌
+        out = [x for x in out if x[0] != "weak_clue"]
     if len(clues) <= 1:
         return out
     best = max(clues, key=lambda x: (x[2], x[1].startswith("text:")))
@@ -290,7 +386,12 @@ def build_info_items(
         if e.id in exclude_ids or not is_detected(e, cfg):
             continue
         low = False
-        for itype, value, conf in element_info(e, cfg):
+        info = element_info(e, cfg)
+        tier = risk_tier(e, cfg)
+        if tier == "inferred":
+            info = info + inferred_items(e, cfg, {t for t, _, _ in info})
+            review.append(e.id)                       # 추정 위험은 '확인 필요'
+        for itype, value, conf in info:
             if conf < review_below:
                 low = True
                 continue
@@ -302,7 +403,7 @@ def build_info_items(
                     it.sources.append(e.id)
             else:
                 merged[key] = InfoItem(itype, value, conf, [e.id])
-        if low and not any(e.id in it.sources for it in merged.values()):
+        if low and tier != "inferred" and not any(e.id in it.sources for it in merged.values()):
             review.append(e.id)
 
     items = list(merged.values())

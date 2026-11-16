@@ -33,16 +33,19 @@ def scaled_element(e: Element, scale: float) -> Element:
     if c.bbox:
         c.bbox = [v * s for v in c.bbox]
     c.text_polygons = [[[x * s, y * s] for x, y in poly] for poly in c.text_polygons]
+    for l in c.text_lines:
+        l.polygon = [[x * s, y * s] for x, y in l.polygon]
     return c
 
 
 def original_mask(e: Element, size: tuple[int, int], scale: float, cfg: dict[str, Any],
-                  extra: int = 0) -> tuple[np.ndarray, str]:
-    """원본 크기 마스크 (bool, H×W). config mask.dilate(작업 사본 픽셀)도 ÷scale 해서 적용, extra는 원본 픽셀."""
+                  extra: int = 0, region: Optional[str] = None) -> tuple[np.ndarray, str]:
+    """원본 크기 마스크 (bool, H×W). config mask.dilate(작업 사본 픽셀)도 ÷scale 해서 적용, extra는 원본 픽셀.
+    region="whole"이면 상자 전체 (전체 교체)."""
     dil = ((cfg.get("mask", {}) or {}).get("dilate", {}) or {})
     cfg0 = dict(cfg)
-    cfg0["mask"] = {"dilate": {k: 0 for k in dil}}
-    m, mtype = element_mask(scaled_element(e, scale), size, cfg0)
+    cfg0["mask"] = dict(cfg.get("mask", {}) or {}, dilate={k: 0 for k in dil})
+    m, mtype = element_mask(scaled_element(e, scale), size, cfg0, region=region)
     d = int(round(dil.get(mtype, 0) / (scale or 1.0))) + int(extra)
     return dilate(m, d), mtype
 

@@ -234,8 +234,29 @@ def find_name(text: str, stopwords=None, ko_stopwords=None) -> list[PatternHit]:
     return hits
 
 
+# 가려진 카드번호: 숫자와 * 4묶음(구분 기호 없어도 됨), * 가 하나 이상이고 숫자 6개 이상 ("1234-56**-****-7890")
+_CARD_MASKED = re.compile(r"(?<![\d*#])[\d*#]{4}[ -]?[\d*#]{4}[ -]?[\d*#]{4}[ -]?[\d*#]{3,4}(?![\d*#])")
+
+
+def find_card_masked(text: str) -> list[PatternHit]:
+    hits = []
+    for m in _CARD_MASKED.finditer(text):
+        raw = m.group(0)
+        if re.search(r"[*#]", raw) and len(_only_digits(raw)) >= 6:
+            hits.append(PatternHit("card_masked", re.sub(r"[ -]", "", raw), raw))
+    return hits
+
+
+# 사업자등록번호 000-00-00000 (가게 번호 → 위치 단서)
+_BIZ_NO = re.compile(r"(?<![\d-])(\d{3})-(\d{2})-(\d{5})(?![\d-])")
+
+
+def find_business_no(text: str) -> list[PatternHit]:
+    return [PatternHit("business_no", _only_digits(m.group(0)), m.group(0)) for m in _BIZ_NO.finditer(text)]
+
+
 PATTERN_FUNCS: list[Callable[[str], list[PatternHit]]] = [
-    find_card_number, find_rrn, find_phone, find_plate, find_road_address,
+    find_card_number, find_card_masked, find_business_no, find_rrn, find_phone, find_plate, find_road_address,
     find_apt_unit, find_dong_name, find_booking_ref, find_name,
 ]
 

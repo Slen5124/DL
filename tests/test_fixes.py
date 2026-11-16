@@ -173,7 +173,8 @@ def test_ocr_downscale_coords_and_note(tmp_path):
         return [[([[80, 40], [160, 40], [160, 80], [80, 80]], "행복약국", 0.9)], []]
 
     stage = OcrStage(engine)
-    stage(p, [big, doc], CFG)
+    no_retry = dict(CFG, ocr=dict(CFG["ocr"], retry=False))      # 가짜 엔진이 항상 2개를 돌려줌 → 다시 읽기는 끔
+    stage(p, [big, doc], no_retry)
     assert shapes[0][:2] == (264, 1280) and len(shapes) == 2
     assert big.text_polygons[0][0] == [100.0, 50.0] and big.text_polygons[0][2] == [200.0, 100.0]
     assert stage.extras["note"].startswith("ocr 읽음 1/2 crop 2개") and "s/crop" in stage.extras["note"]

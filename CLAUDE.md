@@ -70,7 +70,15 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
 - 1단계 완료(테스트 26개 통과): schema, config, preprocess, patterns, info, score, pipeline(요소 JSON → 점수), prep_gallery
 - 2단계 코드 작성(PC 가짜 모델 테스트 통과, 파드 실행 확인 전): detect/(gdino·qr·face·scene), verify/(clip_reclass·ocr),
   mask, models(lazy 로더), pipeline.run_stages·build_stages, `python -m pg.analyze` CLI, scripts/smoke_pod.sh
-  - 순서: gdino → qr → face → scene → clip_reclass → ocr → clip_confirm → mask → 점수. 좌표·마스크는 작업 사본 기준(analysis.json의 image.scale)
+  - 순서: gdino → qr → face → scene → text_scan → clip_reclass → ocr(+다시 읽기) → clip_confirm → mask → 점수.
+    좌표·마스크는 작업 사본 기준(analysis.json의 image.scale)
+  - 역할: 탐지+CLIP = 바꿀 곳 제안 / 글자 읽기 = 점수와 이유 / 사용자 = 최종 결정(4단계) / 처리 = 새로 생성(블러는 안전장치)
+  - 후보 등급(risk_tier): confirmed(읽어서 정보) → 기본 처리 / inferred(CLIP 동의 + 못 읽음, 짧은 변 16px 이상,
+    config inferred_info로 점수, "확인 필요") → 기본 처리 / weak(나머지, 읽었는데 정보 없음 포함) → keep.
+    text_scan 후보는 inferred 불가. 해독 안 된 QR은 inferred(점수 없음). analysis.json choices에 등급·기본·허용 처리
+  - OCR: 못 읽은 줄도 text_lines에 보존(dt_polys), 긴 문서는 조각, 글자 2개 미만이면 확대 → 좌우 뒤집기(ocr_mirrored)
+  - 문서류·결제 카드는 민감한 줄(TextLine.sensitive)만 지움. 새 패턴 card_masked(신원 0.35), business_no(위치 단서)
+  - 영어 건물·상호 이름(간판·주소판 + CLIP 동의)은 weak_clue(위치 0.175)
   - 오탐 대책: 애매한 CLIP '기타'는 OCR 뒤 정보 0개면 제외, 신원 클래스는 clip_agree=False면 클래스만으로 정보 안 생김,
     영어만 있는 자유 글자는 동네 단서 아님, 포함 관계 중복 제거(contain_keep_pairs 예외). 결과 확인: scripts/summarize.py
   - window_view는 창문 영역을 몰라 기본 keep(점수에만 반영)
@@ -78,7 +86,11 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
 - 3단계 코드 작성(PC 가짜 엔진 테스트 통과, 파드 실행 확인 전): src/pg/process/ (masks·ops·qa·core·__main__),
   `python -m pg.process --analysis <2단계 결과>`, scripts/smoke_pod_process.sh
   - 4단계에서 쓸 함수: process.core.resolve_actions + run_with_qa (이미지 + 요소 + 처리 선택 → 결과)
-  - 재시도: replace 시드1 → 시드2 → 넓혀서 LaMa → 블러 / erase 넓히기 2번 → 블러. 재분석 최대 3회
+  - 기본 처리(블러 제외): 판(주소판·동호수·번호판) 통째로 LaMa / 간판 SD 빈 간판 / 문서 민감한 줄 LaMa,
+    못 읽은 문서는 SD 빈 종이 / 신분증 카드 전체 SD / 결제 카드 숫자·이름 줄 / 얼굴 96px 이상 SD 새 얼굴, 작으면 블러
+  - 재시도: replace 시드1 → 시드2 → 넓혀서 LaMa → 블러(얼굴은 LaMa 없이 블러) / erase 넓히기 2번 → 블러. 재분석 최대 3회
+  - SD 후보는 가짜 글자 검사(글자 위치 찾기, 마스크 안 면적 1%·0.4%)로 탈락. 재분석의 새 요소는 new_found로 기록만,
+    점수 after / after_known(새로 발견 제외)
   - LaMa는 models/big-lama.pt, config 해시(sha256 없으면 md5)가 다르면 Telea로 대체
 - 이후: 4단계 Gradio, 5단계 LoRA, 6단계 증류, 7단계 평가
 
@@ -91,5 +103,6 @@ python -m pg.analyze --dir 사진폴더            # 사진 → 탐지·OCR·마
 bash scripts/smoke_pod.sh 사진폴더             # 파드 빠른 확인 + PaddleOCR 캐시 위치 확인
 python -m pg.process --analysis outputs/smoke_XXXX   # 3단계 처리 (safe.jpg, compare.png, report.json)
 bash scripts/smoke_pod_process.sh outputs/smoke_XXXX  # 파드 3단계 빠른 확인
+python scripts/make_story.py --analysis <2단계 사진 폴더> --process <3단계 사진 폴더> --out outputs/story/x.png  # 발표용 6패널
 python scripts/prep_gallery.py --raw raw --clean clean --meta meta
 ```

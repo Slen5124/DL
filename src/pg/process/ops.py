@@ -128,7 +128,11 @@ def batch_seeds(cfg: dict[str, Any], batch: int) -> list[int]:
 def prompts_for(cls: str, cfg: dict[str, Any]) -> tuple[str, str]:
     r = _pc(cfg, "replace")
     p = r.get("prompts", {}) or {}
-    return p.get(cls, p.get("default", "")), r.get("negative", "")
+    neg = r.get("negative", "")
+    extra = (r.get("negative_extra", {}) or {}).get(cls)
+    if extra:
+        neg = f"{neg}, {extra}" if neg else extra
+    return p.get(cls, p.get("default", "")), neg
 
 
 def replace_candidates(img: np.ndarray, m: np.ndarray, cls: str, engine: ReplaceEngine, cfg: dict[str, Any],

@@ -252,22 +252,74 @@ def _res_dict(r) -> Any:
     return {}
 
 
+def _poly_key(p) -> tuple:
+    a = np.asarray(p, dtype=float).reshape(-1, 2)
+    return (round(float(a[:, 0].min())), round(float(a[:, 1].min())),
+            round(float(a[:, 0].max())), round(float(a[:, 1].max())))
+
+
+def ocr_lines_from_result(d: Any) -> list[tuple[list, str, float]]:
+    """PaddleOCR 3.x 결과 하나 → [(다각형, 글자, 확신도)].
+    인식 결과(rec_polys·rec_texts)는 빈 글자도 남기고, 글자 위치(dt_polys)만 있고 인식 결과에 없는 줄은
+    ("", 0.0)으로 넣는다. (예전에는 빈 글자·인식에서 빠진 줄을 버려 카드번호 줄이 사라졌음)"""
+    texts = _as_list(d.get("rec_texts"))
+    scores = _as_list(d.get("rec_scores"))
+    rec_polys = d.get("rec_polys")
+    dt_polys = _as_list(d.get("dt_polys"))
+    rec_polys = _as_list(rec_polys) if rec_polys is not None else dt_polys[:len(texts)]
+    out = [(np.asarray(p, dtype=float).tolist(), str(t), float(s)) for p, t, s in zip(rec_polys, texts, scores)]
+    seen = {_poly_key(p) for p, _, _ in out}
+    for p in dt_polys:
+        if _poly_key(p) not in seen:
+            out.append((np.asarray(p, dtype=float).tolist(), "", 0.0))
+            seen.add(_poly_key(p))
+    return out
+
+
 def paddle_ocr_batch(crops_rgb: Sequence[np.ndarray], o: dict | None = None) -> list[list[tuple[list, str, float]]]:
-    """자른 이미지 여러 장을 predict 한 번에 → 사진마다 [(다각형, 글자, 확신도)]."""
+    """자른 이미지 여러 장을 predict 한 번에 → 사진마다 [(다각형, 글자, 확신도)] (못 읽은 줄은 글자 "")."""
     if len(crops_rgb) == 0:
         return []
     ocr = get_paddle_ocr(o)
     bgrs = [np.ascontiguousarray(c[:, :, ::-1]) for c in crops_rgb]
     results = ocr.predict(bgrs)
+    return [ocr_lines_from_result(_res_dict(r)) for r in results]
+
+
+def get_text_det(o: dict | None = None):
+    """글자 위치 찾기만 (인식 없음). OCR과 같은 검출 모델 가중치 (text_scan, 가짜 글자 검사)."""
+    o = o or {}
+    name = o.get("det_model") or "PP-OCRv5_mobile_det"
+    key = ("textdet", name)
+    if key not in _CACHE:
+        os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(project_path(o.get("cache_dir", "paddle_cache"))))
+        from paddleocr import TextDetection
+        try:
+            _CACHE[key] = TextDetection(model_name=name, enable_mkldnn=False, cpu_threads=ocr_threads(o))
+        except TypeError:                     # 버전에 따라 속도 인자를 안 받으면 기본값으로
+            _CACHE[key] = TextDetection(model_name=name)
+    return _CACHE[key]
+
+
+def text_det_batch(images_rgb: Sequence[np.ndarray], o: dict | None = None) -> list[list[tuple[list, float]]]:
+    """이미지 여러 장 → 사진마다 [(다각형, 점수)]."""
+    if len(images_rgb) == 0:
+        return []
+    det = get_text_det(o)
+    bgrs = [np.ascontiguousarray(c[:, :, ::-1]) for c in images_rgb]
     out = []
-    for r in results:
-        d = _res_dict(r)
-        texts = _as_list(d.get("rec_texts"))
-        scores = _as_list(d.get("rec_scores"))
-        polys = d.get("rec_polys")
-        polys = _as_list(polys if polys is not None else d.get("dt_polys"))
-        out.append([(np.asarray(p, dtype=float).tolist(), str(t), float(s))
-                    for p, t, s in zip(polys, texts, scores) if str(t).strip()])
+    for r in det.predict(bgrs):
+        d = r
+        try:
+            d["dt_polys"]
+        except (KeyError, TypeError, IndexError):
+            j = getattr(r, "json", None)
+            j = j() if callable(j) else j
+            d = (j.get("res", j) if isinstance(j, dict) else {})
+        polys = _as_list(d.get("dt_polys"))
+        scores = _as_list(d.get("dt_scores")) or [1.0] * len(polys)
+        out.append([(np.asarray(p, dtype=float).tolist(), float(s)) for p, s in zip(polys, scores)])
     return out
 
 

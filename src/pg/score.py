@@ -3,12 +3,15 @@
 축 점수 = 100 × (1 − Π(1 − p)),  p = 정보 가중치 × 확신도 계수
 name_combo가 있으면 신원 축에서 이름·전화·소속을 따로 세지 않고 조합 하나로 대체한다.
 요소 기여도 = (전체 점수) − (그 요소를 뺀 점수)
+추천 처리는 후보 등급(risk_tier)으로 정한다: confirmed → actions.default, inferred → actions.default_inferred
+(없으면 default), weak → keep. 문서류·결제 카드는 민감한 줄이 없으면 전체 교체(replace),
+얼굴은 원본 짧은 변이 faces.replace_min_px 미만이면 블러.
 """
 from __future__ import annotations
 
 from typing import Any
 
-from pg.info import build_info_items
+from pg.info import build_info_items, risk_tier
 from pg.schema import AXES, Analysis, AxisScore, Element, InfoItem
 
 
@@ -51,7 +54,35 @@ def _scores(items: list[InfoItem], cfg: dict[str, Any]) -> dict[str, float]:
     return {ax: axis_score(items, ax, cfg)[0] for ax in AXES}
 
 
-def analyze(elements: list[Element], cfg: dict[str, Any], image_id: str = "") -> Analysis:
+def default_action(e: Element, cfg: dict[str, Any], scale: float = 1.0) -> str:
+    """등급과 클래스로 정한 기본 처리. scale = 작업 사본 / 원본 (얼굴 크기 판단용)."""
+    tier = e.risk_tier or risk_tier(e, cfg)
+    if tier == "weak":
+        return "keep"
+    acts = cfg.get("actions", {}) or {}
+    default = acts.get("default", {}) or {}
+    act = default.get(e.cls, "keep")
+    if tier == "inferred":
+        act = (acts.get("default_inferred", {}) or {}).get(e.cls, act)
+    if act == "erase" and e.cls in (cfg.get("line_classes", []) or []):
+        has_lines = any(l.sensitive for l in e.text_lines) if e.text_lines else bool(e.text_polygons)
+        if not has_lines:
+            act = "replace"                       # 지울 줄이 없으면 전체를 새로 그림
+    if e.cls == "face" and act == "replace" and e.bbox:
+        short = min(e.bbox[2] - e.bbox[0], e.bbox[3] - e.bbox[1]) / (scale or 1.0)
+        if short < float((cfg.get("faces", {}) or {}).get("replace_min_px", 96)):
+            act = "blur"
+    return act
+
+
+def scores_excluding(elements: list[Element], cfg: dict[str, Any], exclude_ids: set[int]) -> dict[str, float]:
+    """일부 요소를 뺀 두 축 점수 (처리 후 '새로 발견' 제외 점수 등)."""
+    items, _ = build_info_items(elements, cfg, exclude_ids=exclude_ids)
+    return {ax: round(v, 1) for ax, v in _scores(items, cfg).items()}
+
+
+def analyze(elements: list[Element], cfg: dict[str, Any], image_id: str = "", scale: float = 1.0) -> Analysis:
+    """scale: 작업 사본 / 원본 비율 (얼굴 SD 교체 크기 기준). 모르면 1.0."""
     items, review = build_info_items(elements, cfg)
     base = _scores(items, cfg)
 
@@ -83,12 +114,8 @@ def analyze(elements: list[Element], cfg: dict[str, Any], image_id: str = "") ->
         m = max(e.contribution.values())
         e.level = "red" if m >= lv["red_at"] else "orange" if m >= lv["orange_at"] else "yellow" if m > 0 else "none"
         e.needs_review = e.id in review
-        if m > 0:
-            e.action = cfg["actions"]["default"].get(e.cls, "blur")
-        elif e.needs_review:
-            e.action = "review"
-        else:
-            e.action = "keep"
+        e.risk_tier = risk_tier(e, cfg)
+        e.action = default_action(e, cfg, scale)
 
     return Analysis(image_id=image_id, elements=elements, info_items=items, scores=scores, review=review)
 
