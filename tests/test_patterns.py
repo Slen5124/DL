@@ -82,3 +82,12 @@ def test_boarding_pass_qr():
     bcbp = "M1KIM/MINSU           EABC123 ICNNRTKE 0705 123Y012A0012 100"
     assert any(h.type == "boarding_pass" for h in qr_patterns(bcbp))
     assert not any(h.type == "boarding_pass" for h in qr_patterns("https://menu.example.com"))
+
+
+def test_myeon_eup_only_short_place_names():
+    for s in ["걸어주시면", "하시면", "보내주시면", "확인하시면 됩니다", "드시면"]:
+        assert not any(t == "dong" for t, _ in types(s)), s
+    assert ("dong", "봉평면") in types("평창군 봉평면")
+    assert ("dong", "조치원읍") in types("세종시 조치원읍")
+    assert ("dong", "망원동") in types("망원동")
+    assert ("dong", "신림동") in types("서울 관악구 신림동")

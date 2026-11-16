@@ -68,6 +68,11 @@ evidence_required_for: [id_document, payment_card, id_badge, medicine, ticket, p
 patterns:
   # 영어 이름은 "Name:" 처럼 콜론이 있을 때만, 그리고 이 단어들은 이름이 아님 (대소문자 무시)
   en_name_stopwords: ["Room", "No", "Tel", "Date", "Time", "Number"]   # 따옴표 필수 (YAML은 No를 false로 읽음)
+  # 읍·면은 전체 2~4글자일 때만, 그리고 이 어미로 끝나면 지명이 아님 ("하시면", "보내주시면" 같은 문장 끝)
+  myeon_suffix_stopwords: ["시면", "으면", "하면", "되면", "이면", "라면", "다면", "려면", "주면", "보면"]
+  # 표지판 자유 글자에서 이 단어들을 뺀 뒤 한글이 2글자 미만이면 동네 단서가 아님 (안내·경고 문구)
+  generic_sign_words: ["주의", "조심", "금지", "금연", "안내", "위험", "비상구", "출구", "입구", "화장실", "발빠짐",
+                       "영업시간", "할인", "세일", "이벤트", "감사합니다", "환영합니다", "OPEN", "CLOSE"]
 
 # 점수 구간 (게이지 색)
 bands:

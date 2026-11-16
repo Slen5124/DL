@@ -49,8 +49,25 @@ def looks_like_unit(text: str) -> bool:
     return bool(re.search(r"\d{3,}", text) or re.search(r"[동호층]", text))
 
 
-def name_stopwords(cfg: dict[str, Any]):
-    return (cfg.get("patterns", {}) or {}).get("en_name_stopwords")
+def pattern_opts(cfg: dict[str, Any]) -> dict[str, Any]:
+    """find_patterns에 넘길 config 보조 설정."""
+    p = cfg.get("patterns", {}) or {}
+    return {"name_stopwords": p.get("en_name_stopwords"), "myeon_stopwords": p.get("myeon_suffix_stopwords")}
+
+
+def clip_says_other_class(e: Element) -> bool:
+    """CLIP이 G-DINO와 다른 클래스라고 본 경우 (clip_agree=False, clip_label이 'other'가 아님).
+    애매한 기타(clip_label='other')는 여기 해당하지 않음 → (b) 안내 문구 규칙만 적용해 확인 단계와 점수가 같게 판단.
+    clip_agree가 True·None이면 해당하지 않음 (예전처럼)."""
+    return e.clip_agree is False and e.clip_label != "other"
+
+
+def is_place_text(text: str, cfg: dict[str, Any]) -> bool:
+    """자유 글자가 동네 단서가 될 만한가: 일반 안내·경고 단어(generic_sign_words)를 뺀 뒤 한글이 2글자 이상."""
+    rest = text
+    for w in (cfg.get("patterns", {}) or {}).get("generic_sign_words", []) or []:
+        rest = re.sub(re.escape(str(w)), " ", rest, flags=re.I)
+    return hangul_count(rest) >= 2
 
 
 def class_info_allowed(e: Element, cfg: dict[str, Any]) -> bool:
@@ -88,7 +105,7 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
     # 1) 글자 패턴 (읽힐 때만)
     pats: list[PatternHit] = list(e.patterns)
     if readable and not pats:
-        pats = find_patterns(e.ocr_text, name_stopwords(cfg))
+        pats = find_patterns(e.ocr_text, **pattern_opts(cfg))
     if readable:
         for p in pats:
             if p.type in PATTERN_TO_INFO and p.type != "boarding_pass":
@@ -105,9 +122,10 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
     # 3) 클래스 자체가 주는 정보
     if readable and e.cls in CLUE_TEXT_CLASSES and "exact_address" not in found_types:
         # 영수증은 첫 단어(가게 이름)만, 나머지는 글자 전체를 단서 값으로.
-        # 자유 글자는 한글 2글자 이상일 때만 (영어만 있는 안내문·기념판은 패턴으로 확인될 때만 인정)
+        # 자유 글자는 (a) CLIP이 다른 클래스라고 보지 않았고 (b) 안내·경고 단어를 뺀 한글이 2글자 이상일 때만.
+        # 영어만 있는 글자·안내문은 패턴으로 확인될 때만 인정.
         clue = e.ocr_text.split()[0] if e.cls == "receipt" else e.ocr_text
-        if hangul_count(clue) >= 2:
+        if not clip_says_other_class(e) and is_place_text(clue, cfg):
             out.append(("neighborhood_clue", "text:" + _compact(clue), text_conf))
     if readable and e.cls == "apt_unit" and "unit_number" not in found_types and looks_like_unit(e.ocr_text):
         out.append(("unit_number", "text:" + _compact(e.ocr_text), text_conf))

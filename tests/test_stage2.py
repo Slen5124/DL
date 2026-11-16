@@ -283,7 +283,7 @@ def test_end_to_end_with_fakes(tmp_path):
     ocr = OcrStage(lambda crops: [[([[5, 5], [100, 5], [100, 30], [5, 30]], "망원역 버스정류장", 0.95)],
                                   [([[5, 5], [60, 5], [60, 20], [5, 20]], "010-1234-5678", 0.9)],
                                   [([[5, 5], [90, 5], [90, 20], [5, 20]], "This tree planted on Arbor Day", 0.95)],
-                                  [([[5, 5], [90, 5], [90, 20], [5, 20]], "행복약국", 0.95)]][:len(crops)])
+                                  [([[5, 5], [90, 5], [90, 20], [5, 20]], "행복약국 망원로 12", 0.95)]][:len(crops)])
     stages = [gdino, qr, face, Boom(), scene, clip, ocr, ClipConfirmStage(clip), MaskStage()]
 
     out = tmp_path / "out"
@@ -310,7 +310,7 @@ def test_end_to_end_with_fakes(tmp_path):
     assert by_cls["face"]["mask_type"] == "ellipse"
     assert by_cls["window_view"]["action"] == "keep"
     assert by_cls["qr_code"]["qr_data"] == "hello"
-    # 애매한 기타 + 한글 간판 → 남음 (동네 단서)
+    # 애매한 기타 + 주소 패턴이 있는 간판 → 남음
     assert (by_cls["shop_sign"]["clip_label"], by_cls["shop_sign"]["clip_agree"]) == ("other", False)
     assert by_cls["shop_sign"]["contribution"]["location"] > 0
     assert by_cls["transit_sign"]["clip_agree"] is True

@@ -1,6 +1,7 @@
 """analyze 결과 폴더 요약: 사진마다 점수, 요소별 표, 근거, 제외 사유. <결과폴더>/summary.txt 로도 저장.
 
     python scripts/summarize.py outputs/smoke_1116_1500
+    python scripts/summarize.py outputs/smoke_1116_1500 --full     # ocr_text 전부
 
 결과 폴더만 읽는다 (모델·패키지 필요 없음).
 """
@@ -11,9 +12,10 @@ import json
 from pathlib import Path
 
 
-def _short(text: str, n: int = 30) -> str:
+def _short(text: str, n: int | None = 30) -> str:
+    """n=None이면 자르지 않음 (--full)."""
     t = " ".join((text or "").split())
-    return t if len(t) <= n else t[:n] + "…"
+    return t if n is None or len(t) <= n else t[:n] + "…"
 
 
 def _agree(v) -> str:
@@ -24,7 +26,8 @@ def _reasons(rs: list[dict]) -> str:
     return ", ".join(f"{r['type']}({_short(str(r['value']), 20)}) p={r['p']}" for r in rs) or "-"
 
 
-def summarize_photo(photo_dir: Path) -> list[str]:
+def summarize_photo(photo_dir: Path, full: bool = False) -> list[str]:
+    n = None if full else 30
     a = json.loads((photo_dir / "analysis.json").read_text(encoding="utf-8"))
     sc = a["scores"]
     out = [f"== {photo_dir.name} ==  위치 {sc['location']['score']:.1f} [{sc['location']['band']}]"
@@ -35,7 +38,7 @@ def summarize_photo(photo_dir: Path) -> list[str]:
         c = e.get("contribution", {})
         out.append(f"  {e['id']:>3} {e['class']:<16} {e.get('det_conf', 0):>5.2f} {e.get('clip_label') or '-':<14} "
                    f"{_agree(e.get('clip_agree')):<5} {c.get('location', 0):>5.1f} {c.get('identity', 0):>5.1f} "
-                   f"{e.get('action', ''):<7} {_short(e.get('ocr_text', ''))}")
+                   f"{e.get('action', ''):<7} {_short(e.get('ocr_text', ''), n)}")
     out.append(f"  신원 근거: {_reasons(sc['identity'].get('top_reasons', []))}")
     out.append(f"  위치 근거: {_reasons(sc['location'].get('top_reasons', []))}")
     rej_path = photo_dir / "rejected.json"
@@ -43,7 +46,7 @@ def summarize_photo(photo_dir: Path) -> list[str]:
     for r in rej:
         top3 = ", ".join(f"{k} {v}" for k, v in (r.get("clip_top3") or {}).items())
         out.append(f"  제외: #{r.get('id')} {r.get('class')} det {r.get('det_conf', 0):.2f} — {r.get('reason', '?')}"
-                   f"{' (' + top3 + ')' if top3 else ''}{' 글자: ' + _short(r.get('ocr_text', '')) if r.get('ocr_text') else ''}")
+                   f"{' (' + top3 + ')' if top3 else ''}{' 글자: ' + _short(r.get('ocr_text', ''), n) if r.get('ocr_text') else ''}")
     run = a.get("run", {})
     if run.get("notes"):
         out.append(f"  메모: {', '.join(run['notes'])}")
@@ -52,20 +55,21 @@ def summarize_photo(photo_dir: Path) -> list[str]:
     return out
 
 
-def summarize(result_dir: Path) -> str:
+def summarize(result_dir: Path, full: bool = False) -> str:
     photos = sorted(p for p in Path(result_dir).iterdir() if p.is_dir() and (p / "analysis.json").exists())
     lines = [f"# {result_dir} (사진 {len(photos)}장)", ""]
     for p in photos:
-        lines += summarize_photo(p) + [""]
+        lines += summarize_photo(p, full) + [""]
     return "\n".join(lines)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="analyze 결과 폴더 요약")
     ap.add_argument("result_dir")
+    ap.add_argument("--full", action="store_true", help="ocr_text를 자르지 않고 전부 출력 (기본 30자)")
     args = ap.parse_args()
     d = Path(args.result_dir)
-    text = summarize(d)
+    text = summarize(d, args.full)
     print(text)
     (d / "summary.txt").write_text(text + "\n", encoding="utf-8")
     print(f"저장: {d / 'summary.txt'}")

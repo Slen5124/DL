@@ -19,7 +19,7 @@ from PIL import Image
 
 from pg.detect.boxes import expand_box
 from pg.schema import Element
-from pg.info import name_stopwords
+from pg.info import pattern_opts
 from pg.verify.clip_reclass import is_pending_other
 from pg.verify.patterns import find_patterns
 
@@ -69,12 +69,13 @@ def order_lines(lines: list[Line]) -> list[Line]:
     return [it[0] for row in rows for it in sorted(row, key=lambda t: t[3])]
 
 
-def fill_element(e: Element, lines: list[Line], x0: float, y0: float, f: float, name_stopwords=None) -> None:
+def fill_element(e: Element, lines: list[Line], x0: float, y0: float, f: float,
+                 opts: Optional[dict] = None) -> None:
     lines = order_lines([l for l in lines if l[1].strip()])
     e.text_polygons = [to_original(p, x0, y0, f) for p, _, _ in lines]
     e.ocr_text = " ".join(t.strip() for _, t, _ in lines)
     e.ocr_conf = round(float(np.mean([s for _, _, s in lines])), 4) if lines else 0.0
-    e.patterns = find_patterns(e.ocr_text, name_stopwords)
+    e.patterns = find_patterns(e.ocr_text, **(opts or {}))
 
 
 def default_engine(cfg: dict[str, Any]) -> Engine:
@@ -120,9 +121,9 @@ class OcrStage:
         dt = time.perf_counter() - t0
         if len(results) != len(crops):
             raise RuntimeError(f"OCR 결과 수({len(results)})가 입력 수({len(crops)})와 다름")
-        stop = name_stopwords(cfg)
+        opts = pattern_opts(cfg)
         for (e, x0, y0, f), lines in zip(metas, results):
-            fill_element(e, lines, x0, y0, f, stop)
+            fill_element(e, lines, x0, y0, f, opts)
         read = sum(1 for e, *_ in metas if e.ocr_text)
         self.extras["note"] = f"ocr 읽음 {read}/{len(crops)} crop {len(crops)}개 {dt / len(crops):.2f}s/crop"
         return elements

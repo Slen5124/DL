@@ -133,18 +133,21 @@ def pending(i, cls, text, **kw):
     return el(i, cls, text, clip_label="other", clip_agree=False, **kw)
 
 
-def test_confirm_keeps_korean_shop_drops_english_plaque(tmp_path):
+def test_confirm_keeps_pattern_drops_plaque_and_free_text(tmp_path):
     p = tmp_path / "w.jpg"
     Image.new("RGB", (200, 100)).save(p)
-    els = [pending(1, "shop_sign", "행복약국"),                       # 패턴은 없지만 동네 단서 → 남음
+    els = [pending(1, "shop_sign", "행복약국 망원로 12"),             # 패턴(주소)으로 확인된 정보 → 남음
            pending(2, "address_sign", "This tree planted on Arbor Day"),  # 정보 0개 → 제외
            pending(3, "id_document", ""),                            # 동의 없음 + 글자 없음 → 제외
-           el(4, "address_sign", "This tree planted on Arbor Day", clip_label="address_sign", clip_agree=True)]
+           el(4, "address_sign", "This tree planted on Arbor Day", clip_label="address_sign", clip_agree=True),
+           pending(5, "shop_sign", "행복약국"),                       # 애매한 기타 + 한글 상호명 → 단서라서 남음
+           pending(6, "transit_sign", "발빠짐 주의!")]                # 애매한 기타 + 안내 문구 → 제외
     stage = ClipConfirmStage()
     out = stage(p, els, CFG)
-    assert [e.id for e in out] == [1, 4]                          # 애매한 기타가 아니면 대상 아님
+    assert [e.id for e in out] == [1, 4, 5]                       # 애매한 기타가 아니면 대상 아님
     assert [(r["id"], r["reason"]) for r in stage.extras["rejected"]] == [(2, "clip_other_no_info"),
-                                                                         (3, "clip_other_no_info")]
+                                                                         (3, "clip_other_no_info"),
+                                                                         (6, "clip_other_no_info")]
 
 
 # ---------------- OCR 속도 ----------------
@@ -256,3 +259,70 @@ def test_summarize_writes_table(tmp_path):
     assert "== p1 ==" in text and "신원 근거: critical_id" in text
     assert "clip_other_no_info" in text and "…" in text            # ocr_text 30자에서 자름
     assert " O " in text and " - " in text                         # clip_agree 표시
+
+
+# ---------------- 자유 글자 동네 단서: CLIP 반대·안내 문구 ----------------
+
+def clue_types(text, cls="shop_sign", **kw):
+    return {t for t, _, _ in element_info(el(1, cls, text, **kw), CFG)}
+
+
+def test_generic_warning_sign_not_clue():
+    # 003 사례: 지하철 안전 문구
+    assert "neighborhood_clue" not in clue_types("발빠짐 주의!", "transit_sign", clip_agree=True)
+    assert "neighborhood_clue" not in clue_types("금연 안내", "shop_sign", clip_agree=True)
+    assert "neighborhood_clue" in clue_types("금연 구역 안내", "shop_sign", clip_agree=True)   # '구역'은 목록 밖 (2글자)
+    assert "neighborhood_clue" not in clue_types("OPEN 할인 이벤트", "shop_sign", clip_agree=True)
+
+
+def test_pending_other_korean_shop_kept_and_scored(tmp_path):
+    # 애매한 기타로 보류된 한글 상호명: 확인 단계에서 남고, 같은 element_info라 점수에도 동네 단서로 반영
+    p = tmp_path / "w.jpg"
+    Image.new("RGB", (200, 100)).save(p)
+    shop = pending(1, "shop_sign", "행복약국")
+    out = ClipConfirmStage()(p, [shop], CFG)
+    assert [e.id for e in out] == [1]
+    assert "neighborhood_clue" in clue_types("행복약국", clip_label="other", clip_agree=False)
+    a = analyze(out, CFG)
+    assert any(r["type"] == "neighborhood_clue" for r in a.scores["location"].top_reasons)
+    assert a.elements[0].contribution["location"] > 0
+    # 애매한 기타 + 안내 문구 → 단서 없음 → 확인 단계에서 제외
+    assert "neighborhood_clue" not in clue_types("발빠짐 주의!", "transit_sign", clip_label="other", clip_agree=False)
+    assert ClipConfirmStage()(p, [pending(2, "transit_sign", "발빠짐 주의!")], CFG) == []
+
+
+def test_clip_other_class_hotel_notice_not_clue():
+    # CLIP이 ticket으로 본 호텔 안내문 (다른 클래스라고 판단) → 자유 글자 단서 없음 (지금과 같음)
+    text = "프런트 내선 0번 룸서비스 이용 시간 오전 7시"
+    assert "neighborhood_clue" not in clue_types(text, "shop_sign", clip_label="ticket", clip_agree=False)
+
+
+def test_clip_disagree_free_text_not_clue():
+    # 005 사례: 호텔 룸서비스 안내문 (CLIP 반대)
+    text = "룸서비스를 원하시면 프런트로 전화 걸어주시면 됩니다"
+    assert "neighborhood_clue" not in clue_types(text, "medicine", clip_agree=False)
+    assert analyze([el(1, "shop_sign", text, clip_agree=False)], CFG).scores["location"].score == 0
+    # 패턴으로 확인된 정보는 CLIP이 반대해도 인정
+    assert "exact_address" in clue_types("망원로 12", "shop_sign", clip_agree=False)
+
+
+def test_place_names_still_clue():
+    assert "neighborhood_clue" in clue_types("810 암사 천호 812 강동구청", "transit_sign", clip_agree=True)
+    assert "neighborhood_clue" in clue_types("신림 Sillim 신대방", "transit_sign", clip_agree=True)
+    assert "neighborhood_clue" in clue_types("행복약국")                      # clip_agree None → 예전처럼
+    assert "neighborhood_clue" in clue_types("신림역 출구", "transit_sign", clip_agree=True)  # 안내 단어 빼도 '신림역'
+
+
+def test_summarize_full_option(tmp_path):
+    spec = importlib.util.spec_from_file_location("summarize", ROOT / "scripts" / "summarize.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    long = "가나다라마바사아자차카타파하 " * 5
+    a = analyze([el(1, "shop_sign", long, clip_agree=True)], CFG, "p1")
+    d = tmp_path / "p1"
+    d.mkdir()
+    (d / "analysis.json").write_text(json.dumps(a.to_dict(), ensure_ascii=False), encoding="utf-8")
+    short, full = mod.summarize(tmp_path), mod.summarize(tmp_path, full=True)
+    whole = " ".join(long.split())
+    assert whole in full and whole not in short
+    assert whole[:30] + "…" in short

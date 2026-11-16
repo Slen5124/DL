@@ -118,12 +118,20 @@ _DONG_NAME = re.compile(r"(?<![가-힣0-9])([가-힣]{1,6}(?:동|읍|면))(?![�
 _DONG_STOPWORDS = {"자동", "이동", "운동", "활동", "행동", "작동", "변동", "공동", "가동", "출동", "연동", "진동", "감동", "노동"}
 
 
-def find_dong_name(text: str) -> list[PatternHit]:
+DEFAULT_MYEON_SUFFIX_STOPWORDS = ("시면", "으면", "하면", "되면", "이면", "라면", "다면", "려면", "주면", "보면")
+
+
+def find_dong_name(text: str, myeon_stopwords=None) -> list[PatternHit]:
+    """동은 지금처럼. 읍·면은 전체 2~4글자이고 문장 어미(…하시면, …보내주시면)로 끝나지 않을 때만."""
+    suffixes = tuple(DEFAULT_MYEON_SUFFIX_STOPWORDS if myeon_stopwords is None else myeon_stopwords)
     hits = []
     for m in _DONG_NAME.finditer(text):
         name = m.group(1)
-        if name not in _DONG_STOPWORDS and len(name) >= 2:
-            hits.append(PatternHit("dong", name, name))
+        if name in _DONG_STOPWORDS or len(name) < 2:
+            continue
+        if name[-1] in "읍면" and (len(name) > 4 or name.endswith(suffixes)):
+            continue
+        hits.append(PatternHit("dong", name, name))
     return hits
 
 
@@ -170,15 +178,21 @@ PATTERN_FUNCS: list[Callable[[str], list[PatternHit]]] = [
 ]
 
 
-def find_patterns(text: str, name_stopwords=None) -> list[PatternHit]:
+def find_patterns(text: str, name_stopwords=None, myeon_stopwords=None) -> list[PatternHit]:
     """글자 전체에서 패턴을 찾고 (type, value) 기준으로 중복을 없앤다.
-    name_stopwords: 영어 이름에서 뺄 단어 (None이면 기본값, config patterns.en_name_stopwords)."""
+    name_stopwords: 영어 이름에서 뺄 단어 (None이면 기본값, config patterns.en_name_stopwords)
+    myeon_stopwords: 읍·면으로 치지 않을 어미 (None이면 기본값, config patterns.myeon_suffix_stopwords)"""
     if not text:
         return []
     seen, out = set(), []
     card_digits = set()
     for fn in PATTERN_FUNCS:
-        hits = fn(text, name_stopwords) if fn is find_name else fn(text)
+        if fn is find_name:
+            hits = fn(text, name_stopwords)
+        elif fn is find_dong_name:
+            hits = fn(text, myeon_stopwords)
+        else:
+            hits = fn(text)
         for h in hits:
             if h.type == "card_number":
                 card_digits.add(h.value)
