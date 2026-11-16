@@ -17,7 +17,7 @@ SNS에 올릴 사진에서 **위치 노출**(집·동네 특정)과 **신원 노
 | 장소 | 용도 | 비고 |
 |---|---|---|
 | 연구실 PC (Windows) `C:\yunhan\personal\DL` | **Claude Code는 여기서만 사용.** 코드 작성·수정, 모델 없는 부분 테스트 | 영문 경로 유지 |
-| 딥노이드 GPU 파드 `djung-gpu-shell-v1-worker-0` (H200 141GB, 이미지 nvcr.io/nvidia/pytorch:23.10-py3) `/app/DL` | 모델 실행, 학습, 데모. **Claude Code 사용 불가, 사용자가 직접 명령 실행** | 연구실 PC → 게이트웨이(ssh) → 파드(kubectl exec). 교수님 파드를 허락받고 공용 사용 |
+| 딥노이드 GPU 파드 `djung-gpu-shell-v1-worker-0` (H200 141GB, 이미지 nvcr.io/nvidia/pytorch:23.10-py3) `/workspace/yunhan/DL` | 모델 실행, 학습, 데모. **Claude Code 사용 불가, 사용자가 직접 명령 실행** | 연구실 PC → 게이트웨이(ssh) → 파드(게이트웨이에서 `bash ~/attach.sh`). 교수님 파드를 허락받고 공용 사용 |
 
 **작업 흐름:** PC에서 코드 수정 → git push(사용자) → 파드에서 git pull·실행(사용자) → 결과·오류를 PC의 Claude Code에 붙여넣기 → 수정.
 - 서버에서 돌릴 명령은 항상 **복사해서 바로 쓸 수 있는 형태**로 제시한다.
@@ -25,10 +25,12 @@ SNS에 올릴 사진에서 **위치 노출**(집·동네 특정)과 **신원 노
 - 서버 실행 결과는 `outputs/run_log.txt`에 요약해서 남기게 짠다 (그 파일만 붙여넣으면 되게).
 
 **서버 주의** (자세한 명령은 `docs/server.md`):
-- 파드 안 파일은 파드가 지워지면 사라진다. 영구 저장은 게이트웨이(`~/yunhan/`)와 연구실 PC.
-- 백업 경로: 파드 `/app/DL/outputs` → `kubectl cp` → 게이트웨이 `~/yunhan/outputs/날짜` → `scp` → PC. 학습이 끝날 때마다.
-- 공용 파드: 우리 파일은 `/app/DL` 안에만, 파드 기본 파이썬에 설치 금지(`.venv`만), `kubectl delete pytorchjob` 절대 금지.
-- 가중치 캐시(`/app/DL/hf_cache`)와 패키지는 `setup.sh`로 복구 가능하므로 백업 불필요.
+- 파드 안 파일은 파드가 지워지면 사라진다. 영구 저장은 게이트웨이(`~/yunhan-backups/dl/`)와 연구실 PC.
+- 백업 경로: 파드 `/workspace/yunhan/DL/outputs` → `kubectl cp` → 게이트웨이 `~/yunhan-backups/dl/날짜` → `scp` → PC. 학습이 끝날 때마다.
+- 사진 넣기: PC → `scp` → 게이트웨이 `~/yunhan-transfer/dl/` → `kubectl cp` → 파드 `/workspace/yunhan/DL`.
+- 공용 서버: 게이트웨이와 파드는 **HOI 연구도 같이 쓴다.** 파드는 `/workspace/yunhan/DL`, 게이트웨이는 `~/yunhan-backups/dl/`·`~/yunhan-transfer/dl/` **밖은 건드리지 않는다.**
+- 공용 파드: 파드 기본 파이썬에 설치 금지(`.venv`만), `kubectl delete pytorchjob` 절대 금지.
+- 가중치 캐시(`/workspace/yunhan/DL/hf_cache`)와 패키지는 `setup.sh`로 복구 가능하므로 백업 불필요.
 - 결과물은 전부 `outputs/` 아래에 모은다(내려받기 쉽게).
 - 서버 명령을 제시할 때는 어디서(PC / 게이트웨이 / 파드) 실행하는지 반드시 함께 적는다.
 

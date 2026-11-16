@@ -1,22 +1,25 @@
 # 딥노이드 서버 사용 명령 정리
 
-구조: **연구실 PC → (ssh) → 게이트웨이 서버 → (kubectl) → GPU 파드(H200)**
+구조: **연구실 PC → (ssh) → 게이트웨이 서버 → (`bash ~/attach.sh`) → GPU 파드(H200)**
 
 | 이름 | 값 |
 |---|---|
 | 게이트웨이 | `ssh djung@155.230.117.43 -p 31112` (비밀번호는 연구실 노션 문서) |
+| 파드 접속 | 게이트웨이에서 `bash ~/attach.sh` |
 | 네임스페이스 | `p-knu` |
 | 우리가 쓰는 파드 | `djung-gpu-shell-v1-worker-0` (교수님 파드, 교수님 허락 받고 사용) |
-| 파드 안 작업 폴더 | `/app/DL` |
-| 게이트웨이 백업 폴더 | `~/yunhan/` |
+| 파드 안 작업 폴더 | `/workspace/yunhan/DL` |
+| 가중치 캐시 | `/workspace/yunhan/DL/hf_cache` |
+| 게이트웨이 백업 폴더 | `~/yunhan-backups/dl/` |
+| 게이트웨이 사진 옮기기 폴더 | `~/yunhan-transfer/dl/` |
 | 이미지 | `nvcr.io/nvidia/pytorch:23.10-py3` |
 
 ## 공용 파드 규칙 (꼭 지킬 것)
-- 우리 파일은 **`/app/DL` 안에만** 둔다. `/app`의 다른 폴더는 건드리지 않는다.
-- 파드의 기본 파이썬에 pip 설치하지 않는다. `setup.sh`가 `/app/DL/.venv`에만 설치한다.
+- 이 게이트웨이와 파드는 **HOI 연구도 같이 쓴다.** 파드에서는 `/workspace/yunhan/DL`,
+  게이트웨이에서는 `~/yunhan-backups/dl/`과 `~/yunhan-transfer/dl/` **밖은 건드리지 않는다.**
+- 파드의 기본 파이썬에 pip 설치하지 않는다. `setup.sh`가 `/workspace/yunhan/DL/.venv`에만 설치한다.
 - `kubectl delete pytorchjob ...`은 **절대 실행하지 않는다** (교수님 파드가 통째로 지워짐).
 - 학습 끝나면 결과물을 바로 게이트웨이로 복사한다 (파드가 지워지면 사라짐).
-- 게이트웨이는 연구실 공용 계정이므로 `~/yunhan/` 밖은 건드리지 않는다.
 
 ---
 
@@ -27,12 +30,12 @@ ssh djung@155.230.117.43 -p 31112
 ```
 게이트웨이에서 파드로:
 ```bash
-kubectl exec -it djung-gpu-shell-v1-worker-0 -n p-knu -- /bin/bash
+bash ~/attach.sh
 ```
 
 ## 2. 처음 한 번 (파드 안)
 ```bash
-cd /app
+cd /workspace/yunhan
 ls                       # DL 폴더가 이미 있는지 먼저 확인
 git clone https://github.com/Slen5124/DL.git
 cd DL
@@ -40,39 +43,39 @@ bash setup.sh
 ```
 clone 비밀번호 자리에는 GitHub 개인 액세스 토큰.
 
-게이트웨이에 백업 폴더 (게이트웨이에서, 처음 한 번):
+게이트웨이에 백업·옮기기 폴더 (게이트웨이에서, 처음 한 번):
 ```bash
-mkdir -p ~/yunhan/data ~/yunhan/outputs
+mkdir -p ~/yunhan-backups/dl ~/yunhan-transfer/dl
 ```
 
 ## 3. 매번 파드에 들어온 뒤
 ```bash
-cd /app/DL
+cd /workspace/yunhan/DL
 source .venv/bin/activate
-export HF_HOME=/app/DL/hf_cache
+export HF_HOME=/workspace/yunhan/DL/hf_cache
 git pull                 # PC에서 push한 최신 코드 받기
 ```
 
 ## 4. 사진 넣기 (PC → 게이트웨이 → 파드)
 PC (PowerShell):
 ```powershell
-scp -P 31112 -r C:\yunhan\personal\DL\raw djung@155.230.117.43:~/yunhan/data/
+scp -P 31112 -r C:\yunhan\personal\DL\raw djung@155.230.117.43:~/yunhan-transfer/dl/
 ```
 게이트웨이:
 ```bash
-kubectl cp ~/yunhan/data/raw p-knu/djung-gpu-shell-v1-worker-0:/app/DL/raw
+kubectl cp ~/yunhan-transfer/dl/raw p-knu/djung-gpu-shell-v1-worker-0:/workspace/yunhan/DL/raw
 ```
 
 ## 5. 결과 빼오기 (파드 → 게이트웨이 → PC)
 게이트웨이 (날짜 폴더로 저장해서 덮어쓰기 방지):
 ```bash
 D=$(date +%m%d_%H%M)
-kubectl cp p-knu/djung-gpu-shell-v1-worker-0:/app/DL/outputs ~/yunhan/outputs/$D
+kubectl cp p-knu/djung-gpu-shell-v1-worker-0:/workspace/yunhan/DL/outputs ~/yunhan-backups/dl/$D
 echo $D
 ```
 PC (PowerShell, `<날짜>`는 위에서 출력된 값):
 ```powershell
-scp -P 31112 -r djung@155.230.117.43:~/yunhan/outputs/<날짜> C:\yunhan\personal\DL\outputs\
+scp -P 31112 -r djung@155.230.117.43:~/yunhan-backups/dl/<날짜> C:\yunhan\personal\DL\outputs\
 ```
 
 ## 6. 확인용
