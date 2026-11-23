@@ -4,11 +4,14 @@ run_with_qa(original, elements, actions, scale, cfg, engines)
   - original: 원본 해상도 RGB (H,W,3) uint8, elements: 2단계 요소(작업 사본 좌표), scale: 작업/원본 비율
   - 요소마다 '재시도 사다리'의 현재 단계로 처리 → 합성 → 사진 전체 재분석 → 다시 잡힌 요소만 다음 단계로
   - 재시도 사다리 (각 단계에서 후보가 가짜 글자 검사·영역 OCR 검사에 모두 탈락하면 바로 다음 단계로)
-      replace: 시드 묶음 1 → 시드 묶음 2 → (마스크 넓혀서) LaMa 지우기 → 블러   (마스크 = 상자 전체)
-      replace(얼굴): 시드 묶음 1 → 시드 묶음 2 → 블러   (원본 짧은 변 faces.replace_min_px 미만이면 바로 블러)
-      erase:   지우기 → 넓혀서 지우기 → 더 넓혀서 지우기 → 블러   (판은 통째로, 문서는 민감한 줄)
-      blur:    블러 → 강도 2배
-      fake_qr: 가짜 QR → 블러 (꼭짓점을 못 찾으면 바로 블러)
+      블러는 기본 처리가 아니다: 사다리 맨 끝의 마지막 안전장치와 사용자가 직접 고른 경우에만.
+      replace: 시드 묶음 1 → 시드 묶음 2 → (마스크 넓혀서) LaMa → 더 넓혀서 LaMa → 블러   (마스크 = 상자 전체)
+      replace(얼굴): 시드 묶음 1 → 시드 묶음 2 → 더 넓게 잘라 시드 묶음 1 → 블러   (얼굴은 LaMa를 쓰지 않음)
+               작은 얼굴은 faces.context_by_size만큼 넉넉히 잘라 생성 크기로 키운 뒤 다시 줄여 붙임
+      erase:   지우기 → 넓혀서 지우기 → 더 넓혀서 지우기 → SD 교체 → 블러   (판은 통째로, 문서는 민감한 줄)
+      blur:    블러 → 강도 2배 (사용자가 고른 경우)
+      fake_qr: 가짜 QR → LaMa 지우기 → 블러 (꼭짓점을 못 찾으면 바로 다음 단계)
+    단계별 사유는 기록(steps, path)에, 블러로 대체된 요소는 blur_fallback=True (report·run_log의 '블러 대체' 수)
   - 재분석은 최대 qa.max_attempts 번. 그래도 다시 잡히는 요소는 블러로 바꾸고 마지막으로 한 번 더 재분석해 최종 점수.
   - 재분석에서 처리한 곳·원래 요소와 겹치지 않는 새 요소(확정·추정)는 '새로 발견'으로 기록만 (처리 안 함).
     점수는 두 가지: after(전부), after_known(새로 발견 제외)
@@ -30,15 +33,23 @@ from pg.process.qa import (OcrEngine, TextDetEngine, check_fake_text, check_patc
                            find_new, recaptured, seam_score)
 from pg.schema import Analysis, Element
 
-VALID_ACTIONS = {"keep", "blur", "erase", "replace", "fake_qr"}
-LADDERS: dict[str, list[tuple[str, float]]] = {
-    "replace": [("replace", 0), ("replace", 1), ("erase", 1), ("blur", 1.0)],
-    "erase": [("erase", 0), ("erase", 1), ("erase", 2), ("blur", 1.0)],
-    "blur": [("blur", 1.0), ("blur", 2.0)],
-    "fake_qr": [("fake_qr", 0), ("blur", 1.0)],
-    "replace_face": [("replace", 0), ("replace", 1), ("blur", 1.0)],
+VALID_ACTIONS = {"keep", "blur", "erase", "erase_text", "replace", "fake_qr"}
+# (처리, 값, 넓게 자르기 배율). 값: replace = 시드 묶음 번호, erase = 마스크 넓히기 횟수(qa.dilate_step), blur = 강도.
+# 넓게 자르기 배율 -1 = config faces.wide_context_mult
+LADDERS: dict[str, list[tuple[str, float, float]]] = {
+    "replace": [("replace", 0, 1.0), ("replace", 1, 1.0), ("erase", 1, 1.0), ("erase", 2, 1.0), ("blur", 1.0, 1.0)],
+    "erase": [("erase", 0, 1.0), ("erase", 1, 1.0), ("erase", 2, 1.0), ("replace", 0, 1.0), ("blur", 1.0, 1.0)],
+    "blur": [("blur", 1.0, 1.0), ("blur", 2.0, 1.0)],
+    "fake_qr": [("fake_qr", 0, 1.0), ("erase", 1, 1.0), ("blur", 1.0, 1.0)],
+    "replace_face": [("replace", 0, 1.0), ("replace", 1, 1.0), ("replace", 0, -1.0), ("blur", 1.0, 1.0)],
+    # 간판 (LoRA 없음, 기본 erase_text): 글자만 지우기 → 넓혀서 → 윤곽 안 SD 시드1 → 시드2 → 윤곽 안 LaMa → 블러
+    "erase_text": [("erase_text", 0, 1.0), ("erase_text", 1, 1.0), ("replace", 0, 1.0), ("replace", 1, 1.0),
+                   ("erase", 0, 1.0), ("blur", 1.0, 1.0)],
+    # 간판 (LoRA 켜짐, 기본 replace): 윤곽 안 SD 시드1 → 시드2 → 글자만 지우기 → 넓혀서 → 윤곽 안 LaMa → 블러
+    "replace_sign_lora": [("replace", 0, 1.0), ("replace", 1, 1.0), ("erase_text", 0, 1.0), ("erase_text", 1, 1.0),
+                          ("erase", 0, 1.0), ("blur", 1.0, 1.0)],
 }
-METHOD_ORDER = {"blur": 0, "fake_qr": 0, "erase": 1, "replace": 2}   # 겹치면 나중 처리가 위에
+METHOD_ORDER = {"blur": 0, "fake_qr": 0, "erase": 1, "erase_text": 1, "replace": 2}   # 겹치면 나중 처리가 위에
 
 # (처리된 원본 RGB, 작업 폴더) → (재분석 Analysis, 재분석 작업 사본 scale)
 Reanalyzer = Callable[[np.ndarray, Path], tuple[Analysis, float]]
@@ -79,6 +90,8 @@ def default_reanalyzer(cfg: dict[str, Any]) -> Reanalyzer:
         if not stages:
             stages.extend(build_stages(cfg))
         sr = run_stages(prep.work_path, stages, cfg)
+        from pg.segment import resolve_masks
+        resolve_masks(sr.elements, prep.work_path.parent)        # 윤곽 파일을 찾을 수 있게 절대 경로로
         with Image.open(prep.work_path) as im:
             size = im.size
         return analyze(sr.elements, cfg, "reeval", scale=prep.scale, image_size=size), prep.scale
@@ -112,7 +125,7 @@ def resolve_actions(elements: list[Element], overrides: dict, cfg: dict[str, Any
         if req == "review":
             act, notes[e.id] = "keep", "확인 필요(review) → 유지"
         elif req not in VALID_ACTIONS or (allowed.get(e.cls) and req not in allowed[e.cls]):
-            act = default.get(e.cls, "blur")
+            act = default.get(e.cls, "keep")
             notes[e.id] = f"'{req}'는 {e.cls}에 허용되지 않음 → 기본 처리 '{act}'"
         actions[e.id] = act
     return actions, notes
@@ -133,17 +146,25 @@ class ElementState:
     steps: list[dict] = field(default_factory=list)
     residual: bool = False                    # 끝까지 다시 잡힘
     prompt: Optional[str] = None              # 교체 프롬프트 덮어쓰기 (4단계 직접 고른 영역)
+    sign_lora: bool = False                   # 간판 + LoRA 켜짐 → 교체 사다리가 replace_sign_lora
 
     @property
-    def ladder(self) -> list[tuple[str, float]]:
+    def ladder(self) -> list[tuple[str, float, float]]:
         if self.action == "replace" and self.e.cls == "face":
             return LADDERS["replace_face"]
+        if self.action == "replace" and self.sign_lora:
+            return LADDERS["replace_sign_lora"]
         return LADDERS[self.action]
 
     @property
     def region(self) -> Optional[str]:
-        """전체 교체(replace)는 상자 전체 마스크 (사다리 아래 LaMa·블러도 같은 영역). 얼굴은 타원 그대로."""
-        return "whole" if self.action == "replace" and self.e.cls != "face" else None
+        """이번 단계의 마스크 영역. 글자만 지우기 단계 = 글자 다각형("text"), 전체 교체·간판 사다리의 나머지 단계 =
+        전체("whole": SAM 윤곽, 없으면 상자). 얼굴은 타원 그대로. 그 외(판 지우기, 문서 민감한 줄)는 요소 규칙."""
+        if self.method == "erase_text":
+            return "text"
+        if self.action in ("replace", "erase_text") and self.e.cls != "face":
+            return "whole"
+        return None
 
     @property
     def method(self) -> str:
@@ -158,7 +179,11 @@ class ElementState:
                 "box": list(patch_extent(self.patch) or self.box) if self.box is not None and self.patch is not None
                 else None,
                 "mask_box": list(self.box) if self.box is not None and self.patch is not None else None,
-                "prompt": self.prompt}
+                "prompt": self.prompt,
+                # 블러로 대체됨 (사용자가 블러를 고른 경우는 아님) — 품질 지표
+                "blur_fallback": self.patch is not None and self.method == "blur" and self.action != "blur",
+                "path": [f"{s['step']} {s['method']}: {s.get('reason') or s.get('reanalysis') or s['result']}"
+                         for s in self.steps]}
 
 
 def _save_candidates(cand_dir: Optional[Path], st: ElementState, cands, chosen: Optional[int]) -> None:
@@ -170,16 +195,49 @@ def _save_candidates(cand_dir: Optional[Path], st: ElementState, cands, chosen: 
         Image.fromarray(c.preview).save(cand_dir / f"{st.e.id:02d}_{st.e.cls}_s{c.seed}_{tag}.jpg", quality=90)
 
 
+def blur_fallback_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """블러로 대체된 요소 (품질 지표). 사용자가 블러를 고른 요소는 세지 않는다.
+    {"count", "processed"(처리한 요소 수), "elements": [{id, class, requested, path}]}"""
+    done = [r for r in records if r.get("applied") not in (None, "none")]
+    fb = [r for r in records if r.get("blur_fallback")]
+    return {"count": len(fb), "processed": len(done),
+            "elements": [{"id": r["id"], "class": r["class"], "requested": r.get("requested"),
+                          "path": r.get("path", [])} for r in fb]}
+
+
+def face_context(short_px: float, cfg: dict[str, Any]) -> float:
+    """얼굴 교체 때 잘라낼 여유 (얼굴 크기 대비, 한쪽). 원본 짧은 변이 작을수록 넉넉히 (머리·어깨·배경까지 넣어
+    생성 크기로 키웠을 때 얼굴이 충분히 크고 주변과 어울리게). faces.context_by_size: [[짧은 변 상한 px, 여유], ...]"""
+    table = sorted((cfg.get("faces", {}) or {}).get("context_by_size") or [[48, 1.5], [96, 1.0], [100000, 0.6]],
+                   key=lambda t: t[0])
+    for upper, ctx in table:
+        if short_px < float(upper):
+            return float(ctx)
+    return float(table[-1][1])
+
+
+def replace_context(cls: str, box: Optional[Box], cfg: dict[str, Any], wide: float = 1.0) -> float:
+    """SD 교체 때 마스크 주변 여유. 얼굴은 크기별(face_context), 나머지는 process.replace.context.
+    wide: 재시도 '더 넓게 잘라 다시' 배율 (-1 = faces.wide_context_mult)."""
+    if wide < 0:
+        wide = float((cfg.get("faces", {}) or {}).get("wide_context_mult", 1.6))
+    if cls == "face" and box is not None:
+        base = face_context(min(box[2] - box[0], box[3] - box[1]), cfg)
+    else:
+        base = float(((cfg.get("process", {}) or {}).get("replace", {}) or {}).get("context", 0.5))
+    return base * wide
+
+
 def compute_step(st: ElementState, img: np.ndarray, scale: float, cfg: dict[str, Any], eng: Engines,
                  cand_dir: Optional[Path]) -> Optional[Patch]:
     """현재 단계 하나를 실행. 실패(후보 전부 탈락 등)면 None과 사유를 기록."""
-    method, param = st.ladder[st.step]
+    method, param, wide = st.ladder[st.step]
     H, W = img.shape[:2]
     step_dilate = int(_qa(cfg).get("dilate_step", 8))
-    extra = int(param) * step_dilate if method == "erase" else 0
+    extra = int(param) * step_dilate if method in ("erase", "erase_text") else 0
     m, mtype = original_mask(st.e, (W, H), scale, cfg, extra=extra, region=st.region)
     log: dict[str, Any] = {"step": st.step + 1, "method": method, "mask": mtype}
-    if method == "erase":
+    if method in ("erase", "erase_text"):
         log["dilate_extra"] = extra
     if method == "blur":
         log["strength"] = param
@@ -189,9 +247,13 @@ def compute_step(st: ElementState, img: np.ndarray, scale: float, cfg: dict[str,
 
     if st.box is None:
         reason = "마스크가 비어 있음"
+    elif method in ("erase", "erase_text") and eng.erase is None:
+        reason = "지우기 엔진 없음"
+    elif method == "replace" and eng.replace is None:
+        reason = "교체 엔진 없음"
     elif method == "blur":
         patch = blur_patch(img, m, cfg, float(param))
-    elif method == "erase":
+    elif method in ("erase", "erase_text"):
         patch, st.crop_size = erase_patch(img, m, eng.erase, cfg)
         if patch is not None and eng.ocr is not None:
             chk = check_patches(img, m, [patch], eng.ocr, cfg)[0]
@@ -201,7 +263,10 @@ def compute_step(st: ElementState, img: np.ndarray, scale: float, cfg: dict[str,
     elif method == "replace":
         seeds = batch_seeds(cfg, int(param))
         log["seeds"] = seeds
-        cands, st.crop_size = replace_candidates(img, m, st.e.cls, eng.replace, cfg, seeds, prompt=st.prompt)
+        ctx = replace_context(st.e.cls, st.box, cfg, wide)
+        log["context"] = round(ctx, 3)
+        cands, st.crop_size = replace_candidates(img, m, st.e.cls, eng.replace, cfg, seeds, prompt=st.prompt,
+                                                 context=ctx)
         from pg.process.qa import FakeTextCheck, RegionCheck
         patches = [c.patch for c in cands]
         fakes = [FakeTextCheck(False)] * len(cands)
@@ -293,19 +358,16 @@ def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int
     prompts: 요소 id → 교체 프롬프트 (없으면 config 클래스별 프롬프트)."""
     prompts = prompts or {}
     notes, requested = notes or {}, requested or {}
-    face_min = float((cfg.get("faces", {}) or {}).get("replace_min_px", 96))
     states = []
+    lora = bool((cfg.get("switches", {}) or {}).get("use_lora", False))
+    sign_cls = set((((cfg.get("actions", {}) or {}).get("sign_default", {}) or {}).get("classes")) or [])
     for e in elements:
         act = actions.get(e.id, "keep")
         if act == "keep" or not (e.bbox or e.text_polygons):
             continue
         note = notes.get(e.id, "")
-        if e.cls == "face" and act == "replace" and e.bbox:
-            short = min(e.bbox[2] - e.bbox[0], e.bbox[3] - e.bbox[1]) / (scale or 1.0)
-            if short < face_min:
-                act = "blur"
-                note = (note + "; " if note else "") + f"얼굴 짧은 변 {short:.0f}px < {face_min:.0f}px → 블러"
-        states.append(ElementState(e, requested.get(e.id, act), act, note, prompt=prompts.get(e.id) or None))
+        states.append(ElementState(e, requested.get(e.id, act), act, note, prompt=prompts.get(e.id) or None,
+                                   sign_lora=lora and e.cls in sign_cls))
     max_rounds = int(_qa(cfg).get("max_attempts", 3))
     last_scale = [scale]
 

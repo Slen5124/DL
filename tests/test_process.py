@@ -144,13 +144,17 @@ def test_fake_qr_perspective_replaces_code():
     assert (out[0:60, 0:60] == img[0:60, 0:60]).all()
 
 
-def test_fake_qr_without_corners_falls_back_to_blur():
+def test_fake_qr_without_corners_falls_back_to_erase():
     img = gradient()
     e = Element(1, "qr_code", "qr", [100, 100, 160, 160], 1.0, qr_data="x")
-    eng = Engines(corners=lambda img, box: None)
-    res = run_with_qa(img, [e], {1: "fake_qr"}, 1.0, CFG, eng)
+    # 블러 앞에 LaMa 지우기 단계가 생김 (예전: 바로 블러)
+    res = run_with_qa(img, [e], {1: "fake_qr"}, 1.0, CFG, Engines(erase=gray_erase, corners=lambda img, box: None))
     r = res.records[0]
-    assert r["applied"] == "blur" and r["steps"][0]["reason"] == "QR 꼭짓점을 찾지 못함"
+    assert r["applied"] == "erase" and r["steps"][0]["reason"] == "QR 꼭짓점을 찾지 못함"
+    assert not r["blur_fallback"]
+    # 지우기 엔진도 없으면 그때 블러 (사유 기록)
+    r = run_with_qa(img, [e], {1: "fake_qr"}, 1.0, CFG, Engines(corners=lambda img, box: None)).records[0]
+    assert r["applied"] == "blur" and r["steps"][1]["reason"] == "지우기 엔진 없음" and r["blur_fallback"]
 
 
 # ---------------- 품질 검사 ----------------
@@ -190,22 +194,27 @@ def test_replace_ladder_with_recapture():
     res = run_with_qa(img, [e], {1: "replace"}, 1.0, CFG, eng)
     r = res.records[0]
     methods = [s["method"] for s in r["steps"]]
-    assert methods == ["replace", "replace", "erase", "blur"]
+    # 블러 앞에 '더 넓게 LaMa' 단계 추가, 재분석 최대 4회 (예전: replace, replace, erase, blur / 4회)
+    assert methods == ["replace", "replace", "erase", "erase", "blur"]
     assert r["steps"][0]["seeds"] != r["steps"][1]["seeds"]          # 다른 시드 묶음
-    assert r["steps"][2]["dilate_extra"] == CFG["process"]["qa"]["dilate_step"]   # 넓혀서 LaMa 지우기
-    assert all("다시 잡힘" in s["reanalysis"] for s in r["steps"][:3])
-    assert r["applied"] == "blur" and "블러로 대체" in r["note"]
-    assert res.rounds == 4                                          # 3회 + 블러 대체 후 최종 재분석
+    step = CFG["process"]["qa"]["dilate_step"]
+    assert [s["dilate_extra"] for s in r["steps"][2:4]] == [step, 2 * step]   # 넓혀서 → 더 넓혀서 LaMa
+    assert all("다시 잡힘" in s["reanalysis"] for s in r["steps"][:4])
+    # 재분석 최대 5회(간판 사다리용)라 횟수 초과로 건너뛰지 않고 사다리를 끝까지 내려가 블러 (예전: 4회 초과 → 블러 대체 메모)
+    assert r["applied"] == "blur" and r["blur_fallback"] and r["residual"]
+    assert len(r["path"]) == 5 and "다시 잡힘" in r["path"][0]
+    assert res.rounds == 5
 
 
 def test_erase_ladder_widens_then_blurs():
     img = gradient()
     re = reanalyzer_from(lambda k: [el(9, "apt_unit", [105, 105, 175, 135], ocr_text="101동", ocr_conf=0.95)])
-    eng = Engines(erase=gray_erase, reanalyze=re)
+    eng = Engines(erase=gray_erase, replace=solid_replace(), reanalyze=re)
     res = run_with_qa(img, [el(1, "apt_unit", [100, 100, 180, 140])], {1: "erase"}, 1.0, CFG, eng)
     st = res.records[0]["steps"]
     step = CFG["process"]["qa"]["dilate_step"]
-    assert [s["method"] for s in st] == ["erase", "erase", "erase", "blur"]
+    # 블러 앞에 SD 교체 단계 추가 (예전: erase ×3 → blur)
+    assert [s["method"] for s in st] == ["erase", "erase", "erase", "replace", "blur"]
     assert [s.get("dilate_extra") for s in st[:3]] == [0, step, 2 * step]
 
 
@@ -233,8 +242,9 @@ def test_ocr_fail_and_black_move_down_within_round():
     eng = Engines(erase=gray_erase, replace=solid_replace(), ocr=always_text)
     res = run_with_qa(img, [el(1, "shop_sign", [100, 100, 180, 140])], {1: "replace"}, 1.0, CFG, eng)
     st = res.records[0]["steps"]
-    assert [s["result"] for s in st] == ["fail", "fail", "fail", "ok"] and st[-1]["method"] == "blur"
-    assert "영역 OCR" in st[0]["reason"] and "영역 OCR" in st[2]["reason"]
+    # 교체 2묶음 → LaMa → 더 넓게 LaMa 모두 탈락 → 블러 (예전: 3번 탈락 후 블러)
+    assert [s["result"] for s in st] == ["fail", "fail", "fail", "fail", "ok"] and st[-1]["method"] == "blur"
+    assert "영역 OCR" in st[0]["reason"] and "영역 OCR" in st[3]["reason"]
     # 검은 후보(안전 필터) → 탈락
     eng = Engines(erase=gray_erase, replace=solid_replace((0, 0, 0), flagged=True))
     st = run_with_qa(img, [el(1, "shop_sign", [100, 100, 180, 140])], {1: "replace"}, 1.0, CFG, eng).records[0]["steps"]
@@ -303,9 +313,13 @@ def test_cli_run_outputs(tmp_path):
     assert {(e["class"], e["applied"]) for e in rep2["elements"]} == {("shop_sign", "replace"), ("receipt", "erase")}
     assert (out / "p2" / "candidates").exists()
     lines = log.read_text(encoding="utf-8").splitlines()
-    assert lines[0].startswith("== ") and "지우기 fake" in lines[0] and len(lines) == 3
-    assert "p1 | 처리" in lines[1] and "위치" in lines[1] and "→0.0" in lines[1] and "오류: -" in lines[1]
-    assert res[0]["counts"] == {"erase": 1}
+    # 맨 끝에 '블러 대체 합계' 줄이 생기고, 사진 줄 맨 앞에 블러 대체 수 (예전: 3줄, "p1 | 처리")
+    assert lines[0].startswith("== ") and "지우기 fake" in lines[0] and len(lines) == 4
+    assert "p1 | ★블러 대체 0/1 | 처리" in lines[1] and "위치" in lines[1] and "→0.0" in lines[1] and "오류: -" in lines[1]
+    assert lines[-1].startswith("== ★블러 대체 합계 0 / 처리 요소")
+    assert res[0]["counts"] == {"erase": 1} and res[0]["blur_fallback"] == 0
+    rep = json.loads((out / "p1" / "report.json").read_text(encoding="utf-8"))
+    assert rep["blur_fallback"]["count"] == 0 and rep["blur_fallback"]["processed"] == 1
 
 
 def test_cli_guards(tmp_path):

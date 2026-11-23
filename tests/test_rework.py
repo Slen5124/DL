@@ -200,7 +200,7 @@ def gray_erase(rgb, mask):
     return out
 
 
-def test_face_replace_ladder_and_small_face_blur():
+def test_face_replace_ladder_and_small_face_replaced():
     img = gradient()
     big = Element(1, "face", "face", [100, 100, 220, 230], 0.9)
     small = Element(2, "face", "face", [300, 20, 340, 70], 0.9)
@@ -211,7 +211,7 @@ def test_face_replace_ladder_and_small_face_blur():
                       Engines(erase=gray_erase, replace=rep, reanalyze=re))
     r = {x["id"]: x for x in res.records}
     assert r[1]["applied"] == "replace" and r[1]["attempts"] == 1 and r[1]["steps"][0]["mask"] == "ellipse"
-    assert r[2]["action"] == "blur" and "96px" in r[2]["note"]
+    assert r[2]["action"] == "replace" and r[2]["applied"] == "replace"   # 작은 얼굴도 새로 생성 (예전: 블러)
     assert "face" in rep.prompts[0]
 
 
@@ -222,7 +222,10 @@ def test_face_ladder_skips_lama():
                         for im in imgs]                         # 모든 후보에 가짜 글자 → 탈락
     res = run_with_qa(img, [face], {1: "replace"}, 1.0, CFG, Engines(erase=gray_erase, replace=solid_replace(),
                                                                      text_det=det))
-    assert [s["method"] for s in res.records[0]["steps"]] == ["replace", "replace", "blur"]
+    st = res.records[0]["steps"]
+    assert [s["method"] for s in st] == ["replace", "replace", "replace", "blur"]   # 더 넓게 잘라 한 번 더
+    assert st[2]["context"] > st[0]["context"]
+    assert res.records[0]["blur_fallback"] is True
 
 
 def test_document_replace_uses_whole_box():
@@ -297,7 +300,7 @@ def test_analysis_json_has_choices_and_tiers(tmp_path):
                             clip_agree=True),
                     Element(2, "shop_sign", "grounding_dino", [150, 10, 250, 60], 0.6, ocr_text="OPEN",
                             ocr_conf=0.95, clip_agree=True, ocr_mirrored=True),
-                    Element(3, "face", "face", [200, 100, 330, 260], 0.9)]
+                    Element(3, "face", "face", [200, 100, 330, 260], 0.9)]   # 사진의 17%: 얼굴은 면적 상한 예외
 
     s = process_one(src, tmp_path / "out" / "photo", [Fake()], CFG)
     a = json.loads((tmp_path / "out" / "photo" / "analysis.json").read_text(encoding="utf-8"))

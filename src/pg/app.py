@@ -131,7 +131,9 @@ def _status(sess: Optional[L.Session], msg: str = "") -> str:
 
 
 def _radio(allowed: list[str], value: str, key: str) -> gr.Radio:
-    return gr.Radio(choices=[(L.ACTION_LABELS.get(a, a), a) for a in allowed], value=value, show_label=False,
+    """interactive=True 필수: gr.render 안에서 만든 Radio는 gradio가 비대화형으로 판단해 disabled로 그려져
+    눌러도 바뀌지 않았다 (CSS로 동그라미를 숨겨 흐린 표시도 안 보임)."""
+    return gr.Radio(choices=[(L.ACTION_LABELS.get(a, a), a) for a in allowed], value=value, show_label=False, interactive=True,
                     container=False, elem_classes=["pg-act"], key=key)
 
 
@@ -189,6 +191,8 @@ def build_ui(cfg: dict[str, Any], runner: L.Runner) -> gr.Blocks:
                             rd = _radio(r["allowed"], r["action"], f"act-{s.round}-{r['id']}")
                             rd.change(lambda st, v, eid=r["id"]: _set(st, eid, v), inputs=[sess, rd],
                                       outputs=[sess, canvas, fallback, gauges])
+                            if r["large"]:
+                                gr.Markdown(f"⚠ {r['large']}", elem_classes=["pg-warn"])
 
                 def _manual_card(s: L.Session, r: dict) -> None:
                     with gr.Row(elem_classes=["pg-card", "pg-manual"]):
@@ -199,13 +203,23 @@ def build_ui(cfg: dict[str, Any], runner: L.Runner) -> gr.Blocks:
                             rd = _radio(r["allowed"], r["action"], f"man-{s.round}-{r['id']}")
                             rd.change(lambda st, v, mid=r["id"]: _set(st, mid, v), inputs=[sess, rd],
                                       outputs=[sess, canvas, fallback, gauges])
+                            if r["large"]:
+                                gr.Markdown(f"⚠ {r['large']}", elem_classes=["pg-warn"])
+                            if r["can_outline"]:                 # 모양: 윤곽만 / 그린 네모 전체
+                                sh = gr.Radio(choices=[(v, k) for k, v in L.SHAPE_LABELS.items()], value=r["shape"],
+                                              show_label=False, container=False, interactive=True,
+                                              elem_classes=["pg-act"], key=f"shp-{s.round}-{r['id']}")
+                                sh.change(lambda st, v, mid=r["id"]: _shape(st, mid, v), inputs=[sess, sh],
+                                          outputs=[sess, canvas, fallback, gauges])
+                            elif r["outline_note"]:
+                                gr.Markdown(f"그린 네모 전체 ({r['outline_note']})")
                             if r["action"] == "replace":
                                 with gr.Row():
                                     for name in L.presets(cfg):
                                         b = gr.Button(name, size="sm", min_width=60)
                                         b.click(lambda st, n=name, mid=r["id"]: _preset(st, mid, n), inputs=[sess],
                                                 outputs=[sess])
-                                tb = gr.Textbox(value=r["prompt"], show_label=False, lines=1,
+                                tb = gr.Textbox(value=r["prompt"], show_label=False, lines=1, interactive=True,
                                                 placeholder=f"영어로 입력 (비우면 기본: {L.default_manual_prompt(cfg)})",
                                                 key=f"prm-{s.round}-{r['id']}")
                                 tb.blur(lambda st, v, mid=r["id"]: _prompt(st, mid, v), inputs=[sess, tb],
@@ -218,7 +232,11 @@ def build_ui(cfg: dict[str, Any], runner: L.Runner) -> gr.Blocks:
                                 lambda st, mid=r["id"]: _remove(st, mid), inputs=[sess],
                                 outputs=[sess, canvas, fallback, gauges])
 
-        process_btn = gr.Button("처리", variant="primary")
+        with gr.Row():
+            preview_btn = gr.Button("미리보기 (바뀔 모양)", variant="secondary")
+            process_btn = gr.Button("처리", variant="primary")
+        preview = gr.Image(label="미리보기: 파랑 = 새로 생성, 주황 = 지우기·글자만 지우기, 회색 = 블러, 흰 점선 = 윤곽 대신 상자",
+                           type="pil", interactive=False, visible=False, buttons=[])
         slider = gr.ImageSlider(label="처리 전 ◀▶ 처리 후 (바뀐 곳은 테두리·번호)", type="filepath", interactive=False)
         # object_fit 기본값(cover)은 썸네일 칸에 맞춰 가운데만 잘라 보여 줘서, 가로로 긴 전|후 그림이
         # '처리 전 오른쪽 끝 | 처리 후 왼쪽 끝'처럼 서로 다른 곳으로 보였다 → contain (그림 전체를 보여 줌)
@@ -258,12 +276,17 @@ def build_ui(cfg: dict[str, Any], runner: L.Runner) -> gr.Blocks:
                 L.remove_manual(s, mid)
             return _view(s, False)
 
+        def _shape(s, mid, v):
+            if s is not None:
+                L.set_manual_shape(s, mid, v)
+            return _view(s, False)
+
         # ---------- 분석 ----------
         def on_analyze(path, show, two, progress=gr.Progress()):
             if not path:
                 raise gr.Error("사진을 먼저 올리세요.")
             progress(0.1, desc="분석 중 (탐지·글자 읽기·점수)")
-            s = L.start_session(path, runner.stages, cfg)
+            s = L.start_session(path, runner.stages, cfg, segmenter=runner.segmenter)
             return (*_view(s, two), _reasons_md(s, show), _status(s), None, [], "", gr.update(visible=False))
 
         analyze_btn.click(on_analyze, inputs=[upload, show_text, two_click],
@@ -328,6 +351,14 @@ def build_ui(cfg: dict[str, Any], runner: L.Runner) -> gr.Blocks:
         process_btn.click(on_process, inputs=[sess, fast, show_text, two_click],
                           outputs=[sess, canvas, fallback, gauges, reasons, status, slider, zooms, result, download])
 
+        def on_preview(s):
+            if s is None:
+                raise gr.Error("먼저 분석하세요.")
+            return gr.update(value=L.preview_image(s, cfg), visible=True)
+
+        preview_btn.click(on_preview, inputs=[sess], outputs=[preview])
+        sess.change(lambda: gr.update(visible=False), outputs=[preview])   # 선택이 바뀌면 다시 눌러 보게
+
         # ---------- 세션 지우기 ----------
         def on_delete(s, ok):
             empty = (None, gr.update(value=L.canvas_html(None, cfg), visible=True), gr.update(value=None, visible=False),
@@ -377,7 +408,7 @@ def build_label_ui(cfg: dict[str, Any], folder, labeler: str) -> gr.Blocks:
                     two_click = gr.Checkbox(label="두 번 클릭으로 그리기 (끌어서 그리기가 안 될 때)", value=False)
                     cancel_btn = gr.Button("그리던 영역 취소", size="sm")
             with gr.Column(scale=2):
-                default_axis = gr.Radio(choices=[(v, k) for k, v in LB.AXES.items()], value="location",
+                default_axis = gr.Radio(choices=[(v, k) for k, v in LB.AXES.items()], value="location", interactive=True,
                                         label="새 사각형 기본 종류", elem_classes=["pg-act"])
                 none_btn = gr.Button("이 사진은 위험 없음 (다시 누르면 해제)", variant="secondary")
                 status = gr.Markdown("")
@@ -389,7 +420,7 @@ def build_label_ui(cfg: dict[str, Any], folder, labeler: str) -> gr.Blocks:
                     for r in LB.box_rows(s):
                         with gr.Row(elem_classes=["pg-card"]):
                             gr.Markdown(f"**{r['name']}**")
-                            rd = gr.Radio(choices=[(v, k) for k, v in LB.AXES.items()], value=r["axis"],
+                            rd = gr.Radio(choices=[(v, k) for k, v in LB.AXES.items()], value=r["axis"], interactive=True,
                                           show_label=False, container=False, elem_classes=["pg-act"],
                                           key=f"ax-{s.idx}-{r['i']}-{len(s.boxes)}")
                             rd.change(lambda s_, v, i=r["i"]: _axis(s_, i, v), inputs=[st, rd],

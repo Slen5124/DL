@@ -4,7 +4,9 @@
     python scripts/ui_fake_demo.py --port 7862
     python scripts/ui_fake_demo.py --label        # 정답 표시 모드 (합성 사진 4장 outputs/label_demo/photos, 1장은 EXIF 회전)
 
-- 어떤 사진을 올려도 사진 크기 대비 정해진 위치에 가짜 요소를 놓는다 (확정·추정·약한 후보·얼굴·가장자리 스티커).
+- 어떤 사진을 올려도 사진 크기 대비 정해진 위치에 가짜 요소를 놓는다 (확정·추정·약한 후보·얼굴·가장자리 스티커,
+  글자 줄이 있는 간판 #6 → 기본 '글자만 지우기').
+- 가짜 SAM: 상자보다 조금 안쪽의 모서리 둥근 사각형을 윤곽으로 (직접 그린 영역도 같음). 윤곽선·미리보기 확인용.
 - 처리: 지우기 = 주변 평균색으로 채움, 새로 생성 = 프롬프트에 따라 색이 다른 무늬, 블러는 실제 블러.
 - 재분석: 처음 처리 때 오른쪽 아래에 '새로 발견' 주소판 하나 (--no-new-found로 끔).
 - 세션은 실제 앱과 같이 outputs/ui_sessions/ 에 저장된다 (화면의 '세션 파일 지우기'로 지움). 127.0.0.1 전용.
@@ -27,7 +29,9 @@ from pg import ui_logic as L  # noqa: E402
 from pg.config import load_config  # noqa: E402
 from pg.process.core import Engines  # noqa: E402
 from pg.schema import Element, TextLine  # noqa: E402
+from pg.mask import MaskStage  # noqa: E402
 from pg.score import analyze  # noqa: E402
+from pg.segment import fake_segmenter  # noqa: E402
 
 SAMPLE = ROOT / "outputs" / "ui_demo_sample.jpg"
 
@@ -64,6 +68,8 @@ def make_sample(path: Path = SAMPLE) -> Path:
         d.line([680, 400 + k * 40, 1000, 400 + k * 40], fill=(120, 120, 120), width=3)
     d.ellipse([0, 560, 90, 700], fill=(200, 40, 40))                       # 가장자리 컵 무늬
     d.rectangle([420, 450, 600, 560], fill=(240, 220, 120))                # 상자 (직접 그려 볼 곳)
+    d.rounded_rectangle([744, 45, 1104, 126], radius=14, fill=(160, 40, 40))  # 간판 (#6, 글자만 지우기)
+    d.text((780, 75), "FAKE SHOP 010-0000-0000", fill=(255, 255, 255))
     path.parent.mkdir(parents=True, exist_ok=True)
     img.save(path, quality=92)
     return path
@@ -83,6 +89,10 @@ class FakeStage:
 
         rc = b(0.55, 0.40, 0.85, 0.85)
         ly = rc[1] + (rc[3] - rc[1]) * 0.6
+        sg = b(0.62, 0.05, 0.92, 0.14)
+        sy0, sy1 = sg[1] + (sg[3] - sg[1]) * 0.3, sg[1] + (sg[3] - sg[1]) * 0.7
+        sign_line = TextLine([[sg[0] + 20, sy0], [sg[2] - 30, sy0], [sg[2] - 30, sy1], [sg[0] + 20, sy1]],
+                             "가짜상회 010-0000-0000", 0.95, True, "pattern:phone_full")
         return [
             Element(1, "address_sign", "grounding_dino", b(0.10, 0.10, 0.30, 0.20), 0.62, ocr_text="A", ocr_conf=0.9,
                     clip_agree=True, clip_label="address_sign"),
@@ -94,6 +104,8 @@ class FakeStage:
                     clip_agree=True),
             Element(4, "delivery_sticker", "grounding_dino", b(0.0, 0.62, 0.075, 0.78), 0.52, clip_agree=True),
             Element(5, "face", "face", b(0.40, 0.20, 0.50, 0.36), 0.9),
+            Element(6, "shop_sign", "grounding_dino", sg, 0.66, ocr_text="가짜상회 010-0000-0000", ocr_conf=0.95,
+                    clip_agree=True, clip_label="shop_sign", text_lines=[sign_line]),
         ]
 
 
@@ -149,9 +161,11 @@ def main() -> None:
         return
     sample = make_sample()
     print(f"예시 사진: {sample}  (이 파일이나 아무 사진을 올려 보세요)")
-    runner = L.Runner(cfg, stages=[FakeStage()],
+    seg = fake_segmenter()
+    runner = L.Runner(cfg, stages=[FakeStage(), MaskStage(segmenter=seg)],
                       engines=Engines(erase=fake_erase, replace=fake_replace,
-                                      reanalyze=fake_reanalyzer(cfg, not args.no_new_found), erase_status="fake"))
+                                      reanalyze=fake_reanalyzer(cfg, not args.no_new_found), erase_status="fake"),
+                      segmenter=seg)
     A.launch(A.build_ui(cfg, runner), args.port)
 
 

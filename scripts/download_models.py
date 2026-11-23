@@ -3,6 +3,7 @@
     python scripts/download_models.py              # 전부
     python scripts/download_models.py --skip-sd    # SD 1.5 인페인팅 빼고
     python scripts/download_models.py --only-lama  # LaMa(지우기) 가중치만
+    python scripts/download_models.py --only-sam   # SAM(윤곽 마스크) 가중치만 (config sam.model, 기본 sam-vit-huge 약 2.5GB)
 
 PaddleOCR 한국어 모델은 OCR을 처음 실행할 때 자동으로 받는다 (paddle_cache/).
 LaMa는 models/big-lama.pt 로 받고, config process.erase 의 sha256(없으면 md5)과 비교한다.
@@ -40,6 +41,28 @@ def fetch_hf(desc: str, repo: str, patterns) -> bool:
     print(f"- {desc}: {repo}")
     try:
         path = snapshot_download(repo_id=repo, allow_patterns=patterns)
+        print(f"  완료 → {path}")
+        return True
+    except Exception as ex:
+        print(f"  실패: {ex}")
+        return False
+
+
+def sam_model_id() -> str:
+    cfg = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text(encoding="utf-8")) or {}
+    return str((cfg.get("sam", {}) or {}).get("model", "facebook/sam-vit-huge"))
+
+
+def fetch_sam() -> bool:
+    """SAM 1 (transformers SamModel). safetensors가 있으면 그것만, 없으면 pytorch_model.bin."""
+    from huggingface_hub import snapshot_download
+    repo = sam_model_id()
+    print(f"- SAM (윤곽 마스크): {repo}")
+    try:
+        path = Path(snapshot_download(repo_id=repo, allow_patterns=["*.json", "*.txt", "*.safetensors"]))
+        if not list(path.glob("*.safetensors")):
+            print("  safetensors 없음 → pytorch_model.bin 받기")
+            path = Path(snapshot_download(repo_id=repo, allow_patterns=["*.json", "*.txt", "*.bin"]))
         print(f"  완료 → {path}")
         return True
     except Exception as ex:
@@ -108,13 +131,17 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-sd", action="store_true", help="SD 1.5 인페인팅 가중치는 받지 않음")
     ap.add_argument("--only-lama", action="store_true", help="LaMa(지우기) 가중치만 받음")
+    ap.add_argument("--only-sam", action="store_true", help="SAM(윤곽 마스크) 가중치만 받음")
     args = ap.parse_args()
     if args.only_lama:
         sys.exit(0 if fetch_lama() else 1)
+    if args.only_sam:
+        sys.exit(0 if fetch_sam() else 1)
 
     results = [fetch_hf(*m) for m in HF_MODELS]
     if not args.skip_sd:
         results.append(fetch_hf(*SD_MODEL))
+    results.append(fetch_sam())
     results.append(fetch_yunet())
     results.append(fetch_lama())
 

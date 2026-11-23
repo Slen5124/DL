@@ -271,8 +271,10 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
     # 가정된 이름: 글자가 하나라도 읽힌 물건만 (글자 없는 물체는 이름이 있다고 볼 근거가 없음)
     if e.cls in cfg.get("assume_name_for", []) and "name" not in found_types and allowed and readable:
         out.append(("name", f"assumed:{e.id}", det))
-    if e.cls == "face":
-        # 얼굴은 사진 전체에서 항목 하나로 묶임 (점수는 score.item_p에서 얼굴 수로 계산)
+    if e.cls == "face" and e.risk_tier != "weak" and e.clip_agree is not False:
+        # 얼굴은 사진 전체에서 항목 하나로 묶임 (점수는 score.item_p에서 얼굴 수로 계산).
+        # 알아볼 수 없을 만큼 작은 얼굴(score.face_unidentifiable → weak)과 2차 확인(눈·코·입, CLIP)에
+        # 실패한 얼굴(clip_agree=False, detect.face)은 정보 없음 → 약한 후보
         out.append(("face", "faces", det))
     if e.cls == "window_view":
         out.append(("neighborhood_clue", "window_view", det))

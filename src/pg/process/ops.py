@@ -136,15 +136,18 @@ def prompts_for(cls: str, cfg: dict[str, Any]) -> tuple[str, str]:
 
 
 def replace_candidates(img: np.ndarray, m: np.ndarray, cls: str, engine: ReplaceEngine, cfg: dict[str, Any],
-                       seeds: Sequence[int], prompt: Optional[str] = None) -> tuple[list[Candidate], list[int]]:
-    """마스크 주변을 정사각형으로 잘라 size×size로 생성 → 원래 크기로 되돌려 섞어 붙일 후보들, 원본 crop 크기."""
+                       seeds: Sequence[int], prompt: Optional[str] = None,
+                       context: Optional[float] = None) -> tuple[list[Candidate], list[int]]:
+    """마스크 주변을 정사각형으로 잘라 size×size로 생성 → 원래 크기로 되돌려 섞어 붙일 후보들, 원본 crop 크기.
+    context: 마스크 주변 여유 (없으면 process.replace.context). 작은 얼굴은 넉넉히 → 키워서 생성 → 다시 줄여 붙임."""
     box = mask_box(m)
     if box is None:
         return [], [0, 0]
     r = _pc(cfg, "replace")
     H, W = m.shape
     size = int(r.get("size", 512))
-    cb = context_box(box, W, H, float(r.get("context", 0.5)), int(r.get("min_crop", 128)), square=True)
+    ctx = float(r.get("context", 0.5)) if context is None else float(context)
+    cb = context_box(box, W, H, ctx, int(r.get("min_crop", 128)), square=True)
     rgb, mc = crop(img, cb), crop(m, cb)
     ch, cw = mc.shape
     pil = Image.fromarray(rgb).resize((size, size), Image.BICUBIC)

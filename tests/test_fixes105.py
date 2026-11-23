@@ -16,7 +16,8 @@ def el(i, cls, text="", det=0.9, ocr=0.95, **kw):
 
 
 def face(i, det=0.9):
-    return Element(id=i, cls="face", source="face", bbox=[0, 0, 10, 10], det_conf=det)
+    # 40px (알아볼 수 있는 크기, faces.min_identifiable_px 24 이상). 10px였으나 이제 10px 얼굴은 정보 없음
+    return Element(id=i, cls="face", source="face", bbox=[0, 0, 40, 40], det_conf=det)
 
 
 def info(e):
@@ -39,7 +40,7 @@ def test_faces_grouped_and_capped(n, score):
 def test_face_contribution_split():
     a = analyze([face(i) for i in range(1, 11)], CFG)
     assert all(e.contribution["identity"] == pytest.approx(3.0) for e in a.elements)
-    assert all(e.action == "blur" for e in a.elements)
+    assert all(e.action == "replace" for e in a.elements)            # 작은 얼굴도 새 얼굴 (블러는 기본값 아님)
     # 사용자가 전부 유지로 바꾼 뒤 얼굴 하나를 블러하면 남은 9개로 다시 계산 (상한이라 그대로 30)
     els = a.elements
     for e in els:

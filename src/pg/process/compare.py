@@ -13,8 +13,8 @@ from typing import Optional, Sequence
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-ACTION_KO = {"erase": "지우기", "replace": "새로 생성", "blur": "블러", "fake_qr": "가짜 QR"}
-ACTION_EN = {"erase": "erase", "replace": "new", "blur": "blur", "fake_qr": "fake QR"}
+ACTION_KO = {"erase": "지우기", "erase_text": "글자만 지우기", "replace": "새로 생성", "blur": "블러", "fake_qr": "가짜 QR"}
+ACTION_EN = {"erase": "erase", "erase_text": "text erase", "replace": "new", "blur": "blur", "fake_qr": "fake QR"}
 COLORS = [(230, 50, 50), (40, 120, 230), (20, 160, 80), (150, 60, 200), (245, 140, 0), (0, 170, 190)]
 
 

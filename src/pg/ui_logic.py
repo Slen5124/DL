@@ -48,7 +48,11 @@ INFO_LABELS = {
     "card_masked": "가려진 카드번호", "affiliation": "소속", "face": "얼굴", "name_combo": "이름+연락처 조합",
 }
 TIER_LABELS = {"confirmed": "확정 위험", "inferred": "추정 위험 · 확인 필요", "weak": "약한 후보"}
-ACTION_LABELS = {"keep": "유지", "erase": "지우기", "replace": "교체(새로 생성)", "blur": "블러", "fake_qr": "가짜 QR"}
+ACTION_LABELS = {"keep": "유지", "erase": "지우기", "erase_text": "글자만 지우기", "replace": "교체(새로 생성)",
+                 "blur": "블러", "fake_qr": "가짜 QR"}
+SHAPE_LABELS = {"outline": "윤곽만", "box": "그린 네모 전체"}
+PREVIEW_COLORS = {"replace": (40, 110, 255), "erase": (245, 140, 0), "erase_text": (245, 140, 0),
+                  "blur": (150, 150, 150), "fake_qr": (20, 160, 80)}
 TIER_COLORS = {"confirmed": (230, 60, 40), "inferred": (245, 140, 0), "weak": (160, 160, 160)}
 
 
@@ -96,12 +100,16 @@ class Session:
     prompts: dict[int, str] = field(default_factory=dict)     # 직접 고른 영역의 프롬프트 입력 (영어)
     pending: Optional[tuple[float, float]] = None             # 두 번 클릭 그리기의 시작점 (작업 좌표)
     work_size: tuple[int, int] = (0, 0)
+    manual_shape: dict[int, str] = field(default_factory=dict)        # 직접 영역: outline(윤곽만) | box(그린 네모 전체)
+    manual_outline_note: dict[int, str] = field(default_factory=dict)  # 윤곽 결과 메모 (실패 사유)
+    segmenter: Optional[Callable] = None                               # SAM (없으면 직접 영역은 네모 전체)
 
     def __hash__(self) -> int:
         """gradio는 State가 바뀌었는지를 해시로 본다 (dataclass 기본은 해시 불가 → id로 비교돼 제자리 수정이
         안 보임 → 카드가 다시 그려지지 않음). 화면 카드에 영향을 주는 내용으로 해시."""
         return hash((id(self), self.round, self.new_found_round, tuple(sorted(self.actions.items())),
-                     tuple(m.id for m in self.manual), tuple(sorted(self.prompts.items()))))
+                     tuple(m.id for m in self.manual), tuple(sorted(self.prompts.items())),
+                     tuple(sorted(self.manual_shape.items()))))
 
 
 def new_session_dir(root: Path = SESSION_ROOT, now: Optional[datetime] = None) -> Path:
@@ -133,7 +141,7 @@ def _choices(elements: Sequence[Element], cfg: dict[str, Any]) -> dict[int, dict
 
 
 def start_session(upload: Path, stages: list, cfg: dict[str, Any], root: Path = SESSION_ROOT,
-                  now: Optional[datetime] = None) -> Session:
+                  now: Optional[datetime] = None, segmenter: Optional[Callable] = None) -> Session:
     """사진 → 2단계 분석 (analyze.process_one). 파일 이름은 'photo'로 고정 (원래 파일 이름에 개인정보가 있을 수 있음)."""
     from pg.analyze import process_one
     started = time.time()
@@ -144,12 +152,15 @@ def start_session(upload: Path, stages: list, cfg: dict[str, Any], root: Path = 
         raise RuntimeError("분석 실패: " + "; ".join(s.get("errors", [])))
     a = json.loads(a_path.read_text(encoding="utf-8"))
     els = [Element.from_dict(x) for x in a["elements"]]
+    from pg.segment import resolve_masks
+    resolve_masks(els, d / "photo")                           # SAM 윤곽 파일(masks/*_outline.png)을 찾을 수 있게
     img = a.get("image", {}) or {}
     sess = Session(dir=d, started=started, work_path=d / "photo" / img.get("work_file", "photo_work.jpg"),
                    base_path=d / "photo" / img.get("original_file", "photo_original.jpg"),
                    scale=float(img.get("scale", 1.0)), elements=els, choices=_choices(els, cfg),
                    actions={e.id: (e.action if e.action != "review" else "keep") for e in els},
-                   info=_info_map(a.get("info_items", [])), scores=a.get("scores", {}), upload_path=Path(upload))
+                   info=_info_map(a.get("info_items", [])), scores=a.get("scores", {}), upload_path=Path(upload),
+                   segmenter=segmenter)
     sess.notes = [f"분석 {sum(s.get('timings', {}).values()):.1f}s", *s.get("errors", [])]
     sess.work_size = tuple(img.get("work_size") or _size(sess.work_path))
     save_actions(sess)
@@ -183,6 +194,10 @@ def add_manual(sess: Session, box: Sequence[float], cfg: dict[str, Any], min_px:
     e = Element(mid, "manual_region", "manual", [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)], 1.0,
                 risk_tier="manual")
     e.action = ((cfg.get("actions", {}) or {}).get("default", {}) or {}).get("manual_region", "replace")
+    from pg.score import large_fallback, replace_too_large
+    if e.action == "replace" and replace_too_large(e.bbox, (W, H), cfg, e.cls):   # 넓게 그린 영역은 기본 지우기
+        e.action = large_fallback("manual_region", cfg)
+    segment_manual(sess, e, cfg)
     sess.manual.append(e)
     k = 1 + max([int(n.split()[-1]) for n in sess.manual_names.values()] + [0])
     sess.manual_names[mid] = f"직접 {k}"
@@ -191,6 +206,44 @@ def add_manual(sess: Session, box: Sequence[float], cfg: dict[str, Any], min_px:
     sess.actions[mid] = e.action
     save_actions(sess)
     return mid
+
+
+def segment_manual(sess: Session, e: Element, cfg: dict[str, Any]) -> str:
+    """직접 그린 영역의 SAM 윤곽 (그린 네모를 상자로). 성공하면 기본 '윤곽만', 실패·SAM 없음이면 '그린 네모 전체'.
+    윤곽 파일: 세션 round{n}/manual_masks/{id}_manual_region_outline.png (e.mask 옆, 절대 경로)."""
+    from pg.segment import outline_path, save_outline, segment_elements, uses_sam
+    e.mask = str((sess.dir / f"round{sess.round}" / "manual_masks" / f"{e.id:02d}_manual_region.png").resolve())
+    note = "SAM 없음"
+    outline = None
+    if sess.segmenter is not None and uses_sam(e, cfg):
+        with Image.open(sess.work_path) as im:
+            rgb = np.asarray(im.convert("RGB"))
+        outline, note = segment_elements(rgb, [e], cfg, sess.segmenter).get(e.id, (None, "SAM 대상 아님"))
+    if outline is not None:
+        save_outline(outline, outline_path(e))
+        e.mask_type, sess.manual_shape[e.id] = "", "outline"
+    else:
+        e.mask_type, sess.manual_shape[e.id] = "bbox", "box"
+        note = f"윤곽 실패: {note}"
+    sess.manual_outline_note[e.id] = note
+    return note
+
+
+def has_outline(e: Element) -> bool:
+    from pg.segment import outline_path
+    p = outline_path(e)
+    return p is not None and p.is_absolute() and p.exists()
+
+
+def set_manual_shape(sess: Session, mid: int, shape: str) -> bool:
+    """직접 영역 모양: outline(윤곽만, 윤곽이 있을 때만) | box(그린 네모 전체)."""
+    e = next((m for m in sess.manual if m.id == mid), None)
+    if e is None or shape not in SHAPE_LABELS or (shape == "outline" and not has_outline(e)):
+        return False
+    e.mask_type = "" if shape == "outline" else "bbox"
+    sess.manual_shape[mid] = shape
+    save_actions(sess)
+    return True
 
 
 def add_manual_frac(sess: Session, x0: float, y0: float, x1: float, y1: float, cfg: dict[str, Any]) -> Optional[int]:
@@ -203,7 +256,7 @@ def remove_manual(sess: Session, mid: int) -> bool:
     if mid not in sess.manual_names:
         return False
     sess.manual = [e for e in sess.manual if e.id != mid]
-    for d in (sess.manual_names, sess.prompts, sess.choices, sess.actions):
+    for d in (sess.manual_names, sess.prompts, sess.choices, sess.actions, sess.manual_shape, sess.manual_outline_note):
         d.pop(mid, None)
     save_actions(sess)
     return True
@@ -354,13 +407,38 @@ def save_actions(sess: Session) -> Path:
     p.write_text(json.dumps({str(k): v for k, v in sorted(sess.actions.items()) if k in ids}, ensure_ascii=False,
                             indent=2), encoding="utf-8")
     man = [{"id": m.id, "name": sess.manual_names.get(m.id, ""), "bbox": m.bbox, "action": sess.actions.get(m.id),
-            "prompt": sess.prompts.get(m.id, "")} for m in sess.manual]
+            "prompt": sess.prompts.get(m.id, ""), "shape": sess.manual_shape.get(m.id, "box"),
+            "outline": sess.manual_outline_note.get(m.id, "")} for m in sess.manual]
     (sess.dir / "manual.json").write_text(json.dumps({"round": sess.round, "regions": man}, ensure_ascii=False,
                                                      indent=2), encoding="utf-8")
     return p
 
 
 # ---------------- 화면 문자열 (원문 숨김은 여기서만) ----------------
+
+LARGE_WARNING = "넓은 영역이라 사진이 크게 바뀔 수 있음"
+
+
+def large_warning(sess: Session, e: Element, cfg: dict[str, Any]) -> str:
+    """교체를 고른 넓은 상자 (actions.replace_max_area 초과) 경고. 막지는 않는다."""
+    from pg.score import area_ratio, replace_too_large
+    if sess.actions.get(e.id) != "replace":
+        return ""
+    size = sess.work_size if sess.work_size[0] else _size(sess.work_path)
+    if not replace_too_large(e.bbox, size, cfg, e.cls):
+        return ""
+    return f"{LARGE_WARNING} (사진의 {area_ratio(e.bbox, size) * 100:.0f}%)"
+
+
+def mask_kind(e: Element, cfg: dict[str, Any]) -> str:
+    """카드에 쓰는 마스크 모양: SAM 대상이면 '윤곽 마스크' / '상자 마스크 (윤곽 실패)'."""
+    from pg.segment import uses_sam
+    if not uses_sam(e, cfg):
+        return ""
+    if has_outline(e) and e.mask_type != "bbox":
+        return "윤곽 마스크"
+    return "상자 마스크 (윤곽 실패)" if e.mask_type else ""
+
 
 def card_rows(sess: Session, cfg: dict[str, Any], show_text: bool = False) -> list[dict]:
     """제안 목록 카드. 등급 순서(확정 → 추정 → 약한), 같은 등급은 번호 순."""
@@ -380,6 +458,11 @@ def card_rows(sess: Session, cfg: dict[str, Any], show_text: bool = False) -> li
             parts.append("거울 글자 뒤집어 읽음")
         if e.source == "text_scan":
             parts.append("글자 찾기로 발견")
+        if e.cls == "face" and e.clip_agree is False:
+            parts.append("얼굴 확인 실패 (둥근 표지판 등일 수 있음)")
+        mk = mask_kind(e, cfg)
+        if mk:
+            parts.append(mk)
         if sess.new_found_round:
             parts.append("처리 후 새로 발견")
         raw = []
@@ -389,7 +472,8 @@ def card_rows(sess: Session, cfg: dict[str, Any], show_text: bool = False) -> li
             raw += [f"{INFO_LABELS.get(t, t)}: {v}" for t, v in kinds]
         rows.append({"id": e.id, "tier": ch["tier"], "cls": e.cls, "title": f"#{e.id} {e.cls}",
                      "review": ch["tier"] == "inferred" or ch["review"], "detail": " · ".join(parts), "raw": raw,
-                     "allowed": ch["allowed"], "action": sess.actions.get(e.id, "keep"), "bbox": e.bbox})
+                     "allowed": ch["allowed"], "action": sess.actions.get(e.id, "keep"), "bbox": e.bbox,
+                     "large": large_warning(sess, e, cfg)})
     return rows
 
 
@@ -401,9 +485,12 @@ def manual_rows(sess: Session, cfg: dict[str, Any]) -> list[dict]:
         _, warn = prompt_for(sess, m.id, cfg)
         inside = sorted(eid for eid, ms in covered.items() if m.id in ms)
         detail = ("이 안의 요소 " + ", ".join(f"#{i}" for i in inside) + "은 처리된 것으로 계산") if inside else ""
+        shape = sess.manual_shape.get(m.id, "box")
         rows.append({"id": m.id, "name": sess.manual_names[m.id], "action": sess.actions.get(m.id, "replace"),
+                     "shape": shape, "can_outline": has_outline(m),
+                     "outline_note": sess.manual_outline_note.get(m.id, ""),
                      "allowed": sess.choices[m.id]["allowed"], "prompt": sess.prompts.get(m.id, ""), "warning": warn,
-                     "detail": detail, "bbox": m.bbox})
+                     "detail": detail, "bbox": m.bbox, "large": large_warning(sess, m, cfg)})
     return rows
 
 
@@ -455,6 +542,9 @@ def result_lines(sess: Session, show_text: bool = False) -> list[str]:
     else:
         out.append(f"처리 전 위치 {b['location']:.1f} / 신원 {b['identity']:.1f} → 재분석 생략(빠른 처리)")
     names = r.get("names", {})
+    bf = r.get("blur_fallback") or {}
+    if bf.get("count"):
+        out.append(f"⚠ 블러로 대체된 곳 {bf['count']}개 (새로 생성·지우기가 모두 실패)")
     for rec in r.get("records", []):
         tail = f" (요청 {ACTION_LABELS.get(rec['requested'], rec['requested'])})" if rec["applied"] != rec["action"] else ""
         who = names.get(rec["id"]) or f"#{rec['id']} {rec['class']}"
@@ -480,6 +570,55 @@ def _dashed(d: ImageDraw.ImageDraw, box, color, width: int, dash: int = 10, gap:
             pos += dash + gap
 
 
+def outline_for(e: Element, size: tuple[int, int]) -> Optional[np.ndarray]:
+    """화면에 그릴 윤곽 (있고, 상자로 바꾸지 않았을 때)."""
+    if e.mask_type == "bbox":
+        return None
+    from pg.segment import load_outline
+    return load_outline(e, size)
+
+
+def _draw_contour(d: ImageDraw.ImageDraw, m: Optional[np.ndarray], color, width: int) -> None:
+    if m is None or not m.any():
+        return
+    import cv2
+    cs, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cs:
+        pts = [(int(p[0][0]), int(p[0][1])) for p in c]
+        if len(pts) >= 2:
+            d.line(pts + [pts[0]], fill=color, width=width)
+
+
+def preview_image(sess: Session, cfg: dict[str, Any]) -> Image.Image:
+    """처리 전 미리보기: 지금 고른 처리대로 '이 모양으로 바뀜' (처리와 같은 마스크 규칙, 작업 사본 크기).
+    파랑 = 새로 생성, 주황 = 지우기·글자만 지우기, 회색 = 블러. 윤곽을 못 쓴 SAM 대상은 '상자' 표시."""
+    from pg.mask import element_mask
+    from pg.segment import uses_sam
+    with Image.open(sess.work_path) as im:
+        img = im.convert("RGB")
+    W, H = img.size
+    tint = np.zeros((H, W, 4), np.uint8)
+    lw = max(2, W // 400)
+    boxes = []
+    for e in sess.elements + sess.manual:
+        act = sess.actions.get(e.id, "keep")
+        if act == "keep" or e.cls == "window_view" or not (e.bbox or e.text_polygons):
+            continue
+        region = "text" if act == "erase_text" else ("whole" if act == "replace" and e.cls != "face" else None)
+        m, mtype = element_mask(e, (W, H), cfg, region=region)
+        tint[m] = (*PREVIEW_COLORS.get(act, (40, 110, 255)), 110)
+        if uses_sam(e, cfg) and mtype == "bbox" and e.bbox:
+            boxes.append(e.bbox)
+    img = Image.alpha_composite(img.convert("RGBA"), Image.fromarray(tint, "RGBA")).convert("RGB")
+    d0 = ImageDraw.Draw(img)
+    for b in boxes:
+        _dashed(d0, b, (255, 255, 255), lw)
+    mx = int(_ui(cfg).get("display_max_side", 1400))
+    if max(img.size) > mx:
+        img.thumbnail((mx, mx), Image.LANCZOS)
+    return img
+
+
 def overlay(sess: Session) -> Image.Image:
     """작업 사본 위에 요소 번호·등급 선 스타일. 처리를 고른 요소는 상자 안을 옅게 칠함. 글자 원문은 쓰지 않음."""
     with Image.open(sess.work_path) as im:
@@ -498,8 +637,9 @@ def overlay(sess: Session) -> Image.Image:
         font = ImageFont.load_default(size=max(14, W // 70))
     except TypeError:
         font = ImageFont.load_default()
-    for m in sess.manual:                                       # 직접 고른 영역: 파란 점선
-        _dashed(d, m.bbox, (30, 90, 230), lw, dash=12, gap=6)
+    for m in sess.manual:                                       # 직접 고른 영역: 파란 점선 (그린 네모)
+        _dashed(d, m.bbox, (30, 90, 230), max(1, lw // 2) if sess.manual_shape.get(m.id) == "outline" else lw,
+                dash=12, gap=6)
         label = f"{sess.manual_names[m.id].replace('직접', 'M')} {sess.actions.get(m.id, '')}"
         l, t, r, b = d.textbbox((0, 0), label, font=font)
         d.rectangle([m.bbox[0], m.bbox[1], m.bbox[0] + r - l + 6, m.bbox[1] + b - t + 4], fill=(30, 90, 230))
@@ -510,12 +650,18 @@ def overlay(sess: Session) -> Image.Image:
         d.ellipse([px - rr, py - rr, px + rr, py + rr], outline=(30, 90, 230), width=lw)
         d.line([px - 2 * rr, py, px + 2 * rr, py], fill=(30, 90, 230), width=lw)
         d.line([px, py - 2 * rr, px, py + 2 * rr], fill=(30, 90, 230), width=lw)
+    for m in sess.manual:                                       # 직접 영역 윤곽 (윤곽만일 때)
+        if sess.manual_shape.get(m.id) == "outline":
+            _draw_contour(d, outline_for(m, img.size), (30, 90, 230), lw)
     for e in sess.elements:
         if not e.bbox or e.cls == "window_view":
             continue
         tier = sess.choices[e.id]["tier"]
         color = TIER_COLORS.get(tier, (160, 160, 160))
-        if tier == "inferred":
+        ol = outline_for(e, img.size) if sess.actions.get(e.id, "keep") != "keep" else None
+        if ol is not None:                                       # 처리를 고른 요소: 상자 대신 윤곽선
+            _draw_contour(d, ol, color, lw)
+        elif tier == "inferred":
             _dashed(d, e.bbox, color, lw)
         else:
             d.rectangle(e.bbox, outline=color, width=1 if tier == "weak" else lw)
@@ -597,7 +743,9 @@ def run_process(sess: Session, cfg: dict[str, Any], engines, fast: bool = False,
                  new_found=res.new_found, tiers=tier_counts(sess.elements, cfg), records=res.records, names=names)
     slider, zooms = change_views(original, res.image, res.records, names, out,
                                  int(_ui(cfg).get("display_max_side", 1400)))
+    from pg.process.core import blur_fallback_summary
     sess.last = {"round": sess.round, "safe": safe, "compare": out / "compare.png", "before": before, "after": after,
+                 "blur_fallback": blur_fallback_summary(res.records),
                  "after_known": res.after_known, "new_found": res.new_found, "records": res.records, "names": names,
                  "slider": slider, "zooms": zooms}
     keep = ("safe", "compare", "slider", "zooms")
@@ -649,6 +797,7 @@ def _next_round(sess: Session, res, safe: Path, cfg: dict[str, Any]) -> None:
     sess.work_path, sess.base_path, sess.scale = work, safe, float(res.after_scale)
     sess.work_size = (w, h)
     sess.manual, sess.manual_names, sess.prompts, sess.pending = [], {}, {}, None   # 지난 단위의 직접 영역은 처리 끝
+    sess.manual_shape, sess.manual_outline_note = {}, {}
     sess.elements = els
     sess.choices = _choices(els, cfg)
     sess.actions = {e.id: sess.choices[e.id]["default"] for e in els}
@@ -693,10 +842,19 @@ def delete_session(sess: Session, root: Path = SESSION_ROOT) -> list[Path]:
 class Runner:
     """앱 전체에서 한 번만 만드는 단계·엔진 묶음 (모델 캐시는 pg.models)."""
 
-    def __init__(self, cfg: dict[str, Any], stages: Optional[list] = None, engines=None):
+    def __init__(self, cfg: dict[str, Any], stages: Optional[list] = None, engines=None, segmenter=None):
         self.cfg = cfg
         self._stages = stages
         self._engines = engines
+        self._segmenter = segmenter
+
+    @property
+    def segmenter(self):
+        """직접 그린 영역용 SAM (config sam.enabled가 꺼져 있으면 None)."""
+        if self._segmenter is None and (self.cfg.get("sam", {}) or {}).get("enabled", True):
+            from pg.segment import default_segmenter
+            self._segmenter = default_segmenter(self.cfg)
+        return self._segmenter
 
     @property
     def stages(self) -> list:
@@ -731,6 +889,8 @@ def preload_models(cfg: dict[str, Any], log: Callable[[str], None] = print) -> N
     if ok:
         steps.append(("LaMa", lambda: M.get_lama(e.get("model", "models/big-lama.pt"))))
     steps.append(("SD 1.5 인페인팅", lambda: M.get_sd_inpaint((pc.get("replace", {}) or {}).get("model"))))
+    if (cfg.get("sam", {}) or {}).get("enabled", True):
+        steps.append(("SAM", lambda: M.get_sam((cfg.get("sam", {}) or {}).get("model", "facebook/sam-vit-huge"))))
     for name, fn in steps:
         t0 = time.perf_counter()
         try:

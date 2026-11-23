@@ -40,7 +40,7 @@ SNS에 올릴 사진에서 **위치 노출**(집·동네 특정)과 **신원 노
    QR·바코드(OpenCV+pyzbar, 해독까지), 타인 얼굴(YuNet), 창밖 풍경(CLIP B/16 장면 점수)
 2. OCR + 패턴: PaddleOCR 한국어 → 주소·동호수·동 이름·전화·카드(룬)·주민번호·차량·예약번호·이름·탑승권 QR
 3. CLIP 재분류: 카드류(명함·신분증·결제 카드) 구분, '기타' 제외
-4. 마스크 규칙(SAM 안 씀): 글자 위험물=글자 영역, 물건=상자, 얼굴=타원, 조금 넓힘
+4. 마스크: 간판·판·문서(전체 교체)·카드·화면·직접 영역은 SAM 1 윤곽(sam.model, 기본 ViT-H), 실패하면 상자. 문서 민감한 줄=줄 띠, 얼굴=타원
 5. 정보 항목: 요소 → 노출된 정보(정확한 주소, 동네 단서, 이름, 전화…), 같은 정보는 하나로
 6. 두 축 점수: 점수 = 100 × (1 − Π(1 − 가중치 × 확신도)), 이름+전화/소속은 조합 0.85, 낮은 확신도는 '확인 필요'
 7. 사용자 선택(Gradio): 요소별 유지·지우기·교체·블러, 점수 즉시 갱신
@@ -87,9 +87,14 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
 - 3단계 코드 작성(PC 가짜 엔진 테스트 통과, 파드 실행 확인 전): src/pg/process/ (masks·ops·qa·core·__main__),
   `python -m pg.process --analysis <2단계 결과>`, scripts/smoke_pod_process.sh
   - 4단계에서 쓸 함수: process.core.resolve_actions + run_with_qa (이미지 + 요소 + 처리 선택 → 결과)
-  - 기본 처리(블러 제외): 판(주소판·동호수·번호판) 통째로 LaMa / 간판 SD 빈 간판 / 문서 민감한 줄 LaMa,
-    못 읽은 문서는 SD 빈 종이 / 신분증 카드 전체 SD / 결제 카드 숫자·이름 줄 / 얼굴 96px 이상 SD 새 얼굴, 작으면 블러
-  - 재시도: replace 시드1 → 시드2 → 넓혀서 LaMa → 블러(얼굴은 LaMa 없이 블러) / erase 넓히기 2번 → 블러. 재분석 최대 3회
+  - 방향: 블러는 기본값으로 쓰지 않음 (재시도 마지막 안전장치·사용자 선택만). 기본은 새로 생성(SD) 또는 지우고 채우기(LaMa)
+  - 기본 처리: 판(주소판·동호수·번호판) 통째로 LaMa / 간판 SD 빈 간판 / 문서 민감한 줄 LaMa,
+    못 읽은 문서는 SD 빈 종이 / 신분증 카드 전체 SD / 결제 카드 숫자·이름 줄 / 얼굴은 크기와 상관없이 SD 새 얼굴
+    (작은 얼굴은 faces.context_by_size만큼 넉넉히 잘라 키워서 생성, 원본 짧은 변 faces.min_identifiable_px 미만은
+    알아볼 수 없음 → 정보 없음·weak·유지). 사진 면적 10%(actions.replace_max_area) 넘는 교체는 기본 지우기 + 경고(얼굴 예외)
+  - 재시도: replace 시드1 → 시드2 → 넓혀서 LaMa → 더 넓혀서 LaMa → 블러 / 얼굴 시드1 → 시드2 → 더 넓게 잘라 → 블러 /
+    erase 넓히기 2번 → SD 교체 → 블러 / 가짜 QR → LaMa → 블러. 재분석 최대 4회.
+    블러로 대체된 요소 = 품질 지표 (report.json blur_fallback, run_log '★블러 대체 n/처리 m', 마지막 줄 합계)
   - SD 후보는 가짜 글자 검사(글자 위치 찾기, 마스크 안 면적 1%·0.4%)로 탈락. 재분석의 새 요소는 new_found로 기록만,
     점수 after / after_known(새로 발견 제외)
   - LaMa는 models/big-lama.pt, config 해시(sha256 없으면 md5)가 다르면 Telea로 대체
@@ -104,6 +109,13 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
     좌표: 처리 기록 box = 조각이 실제로 바꾼 범위(원본 좌표, mask_box는 마스크 상자). 확대는 전·후를 같은 원본 상자로,
     슬라이더·compare.png는 process.compare.display_pair로 사진과 box를 같은 배율. 갤러리는 object_fit=contain 필수
   - PC 확인: python scripts/ui_fake_demo.py (모델 없이 가짜 분석·처리, 127.0.0.1:7861)
+  - SAM 윤곽(src/pg/segment.py, transformers SamModel, 업그레이드 없이): mask 단계에서 상자 → 후보 3장 → 검사(점수 0.80,
+    상자 대비 20%, 상자 밖 15%, 조각 1개, 가장 큰 조각 85%) → 통과하면 masks/{id}_{cls}_outline.png (글자 다각형 합침),
+    실패하면 상자 + 사유 (run_log '윤곽 n / 상자 대체 m'). 상대 마스크 경로는 segment.resolve_masks로 (3단계·4단계·재분석)
+  - 간판 기본: actions.sign_default (LoRA 없음 erase_text=윤곽 안 글자만 LaMa / LoRA 있음 replace=윤곽 안 SD).
+    사다리 글자만 → 넓혀서 → SD 시드1 → 시드2 → 윤곽 LaMa → 블러 (LoRA면 SD 먼저). 재분석 최대 5회
+  - 얼굴 오탐: YuNet 5점(눈·코·입) 위치 + CLIP '사람 얼굴' vs '둥근 표지판…' 확인, 실패하면 clip_agree=False → 약한 후보(유지)
+  - 화면: 처리 고른 요소는 윤곽선, '미리보기(바뀔 모양)', 직접 영역 '윤곽만 / 그린 네모 전체'
   - 정답 표시 모드(평가용, 모델 없음): `python -m pg.app --label <사진 폴더> --labeler <이름>`, 로직 src/pg/label.py.
     정답 <사진 폴더>/../labels/<이름>.json {image, size, boxes[{box 0~1 비율, axis location|identity|both}], none, labeler},
     EXIF 회전 반영 좌표, 넘길 때·고칠 때마다 자동 저장, 글자 메모 칸 없음, 정답 폴더는 프로젝트 안만, labels/ git 제외
@@ -123,6 +135,7 @@ bash scripts/smoke_pod_process.sh outputs/smoke_XXXX  # 파드 3단계 빠른 �
 python scripts/make_story.py --analysis <2단계 사진 폴더> --process <3단계 사진 폴더> --out outputs/story/x.png  # 발표용 6패널
 python -m pg.app                                      # 4단계 화면 (127.0.0.1:7860, --no-preload)
 python scripts/ui_fake_demo.py                        # 4단계 화면을 모델 없이 PC에서 확인 (127.0.0.1:7861)
+python scripts/smoke_sam.py                           # 파드 SAM 윤곽 빠른 확인 (합성 이미지, outputs/smoke_sam)
 python -m pg.app --label raw/eval --labeler 이름     # 정답 표시 모드 (정답은 raw/labels/)
 python scripts/ui_fake_demo.py --label                # 정답 표시 모드를 합성 사진으로 확인
 python scripts/prep_gallery.py --raw raw --clean clean --meta meta

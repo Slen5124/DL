@@ -120,7 +120,25 @@ phone_identity_for: [parcel_mail, delivery_sticker, id_badge, ticket, medicine, 
 faces:
   max_p: 0.30
   step: 0.05
-  replace_min_px: 96       # 원본 기준 얼굴 상자 짧은 변이 이 이상이면 SD로 새 얼굴, 작으면 블러
+  # 얼굴은 크기와 상관없이 새 얼굴 생성(SD)이 기본. 블러는 재시도가 다 실패했을 때만.
+  min_identifiable_px: 24  # 원본 짧은 변이 이보다 작은 얼굴은 알아볼 수 없음 → 정보 없음·약한 후보·기본 유지
+  context_by_size:         # 교체 때 얼굴 주변 여유 (얼굴 크기 대비, 한쪽): [원본 짧은 변 상한 px, 여유]
+    - [48, 1.5]            #   48px 미만: 얼굴의 4배 폭을 잘라 512로 키움 (머리·어깨·배경 포함)
+    - [96, 1.0]            #   96px 미만: 3배
+    - [100000, 0.6]        #   그 이상: 2.2배
+  wide_context_mult: 1.6   # 재시도 '더 넓게 잘라 다시' 때 여유 배율
+  mask: ellipse            # ellipse | sam. 얼굴은 타원이 기본 (SAM 머리 윤곽은 머리카락·목까지 다시 그려 변화가 큼)
+  # 얼굴 오탐(둥근 표지판 등) 2차 확인. 실패하면 약한 후보(유지)로 남김 (지우지 않음). clip_agree=False, clip_label=사유
+  check:
+    landmarks: true        # YuNet 눈·코·입 5점 위치 검사
+    eye_dist: [0.25, 0.65] # 두 눈 사이 거리 / 상자 폭
+    aspect: [0.6, 1.6]     # 상자 가로/세로
+    nose_between: 0.15     # 코가 두 눈 사이(눈 선 위 투영)에서 벗어나도 되는 여유 (눈 거리 비율)
+    clip: true             # CLIP으로 '사람 얼굴' vs '둥근 표지판·로고·시계' 비교
+    clip_face: ["a photo of a human face", "a close-up photo of a person's face"]
+    clip_not_face: ["a round traffic sign", "a circular logo", "a round clock", "a round sign board",
+                    "a round lamp", "a cartoon character drawing"]
+    clip_expand: 0.2       # CLIP에 넣을 때 상자를 넓히는 비율
 
 # 글자 패턴 보조 설정
 patterns:
@@ -176,11 +194,11 @@ element_levels:
 
 # 클래스별 기본 처리와 허용 옵션
 actions:
-  # 확정 위험(confirmed)의 기본 처리. 블러는 기본값에서 빠짐 (작은 얼굴, 재시도 마지막 안전장치만)
+  # 확정 위험(confirmed)의 기본 처리. 블러는 기본값으로 쓰지 않음 (재시도 마지막 안전장치와 사용자 선택만)
   #   판(address_sign·apt_unit·license_plate): 판 통째로 LaMa
-  #   간판(shop_sign·transit_sign): 판 통째로 SD 빈 간판 → LaMa → 블러
+  #   간판(shop_sign·transit_sign): 판 통째로 SD 빈 간판 (실패 → LaMa → 더 넓게 LaMa → 블러)
   #   문서류·결제 카드: 민감한 줄이 있으면 그 줄만 LaMa(erase), 없으면 전체를 SD로 새로(replace)
-  #   얼굴: 원본 짧은 변 faces.replace_min_px 이상이면 SD 새 얼굴, 작으면 블러
+  #   얼굴: 크기와 상관없이 SD 새 얼굴 (작은 얼굴은 넉넉히 잘라 키워서). 알아볼 수 없는 얼굴은 약한 후보·유지
   default:
     address_sign: erase
     apt_unit: erase
@@ -202,6 +220,16 @@ actions:
     # 창문 영역 분할이 생기기 전까지는 점수에만 반영하고 기본은 그대로 둔다.
     window_view: keep
     manual_region: replace   # 직접 고른 영역: 기본은 새로 생성
+  # 교체(SD) 안전장치: 상자가 사진 면적의 이 비율을 넘으면 기본 처리를 교체 대신 지우기(얼굴처럼 지우기가 없으면 블러).
+  # 사용자가 교체를 고르면 화면에 "넓은 영역이라 사진이 크게 바뀔 수 있음" 경고 (막지는 않음)
+  replace_max_area: 0.10
+  replace_area_exempt: [face]   # 이 클래스는 면적 상한 예외 (큰 얼굴도 새 얼굴 생성, 경고 없음)
+  # 간판 기본 처리: LoRA가 없으면 '글자만 지우기'(SAM 윤곽 안 글자 다각형만 LaMa), LoRA가 켜지면(switches.use_lora)
+  # '윤곽 안 새로 생성'. 글자 다각형이 하나도 없으면 replace.
+  sign_default:
+    classes: [shop_sign, transit_sign]
+    without_lora: erase_text
+    with_lora: replace
   # 추정 위험(inferred)의 기본 처리 (없으면 default). 못 읽은 문서는 전체를 빈 종이로
   default_inferred:
     parcel_mail: replace
@@ -215,9 +243,9 @@ actions:
   allowed:
     address_sign: [keep, erase, replace, blur]
     apt_unit: [keep, erase, replace, blur]
-    shop_sign: [keep, erase, replace, blur]
+    shop_sign: [keep, erase_text, erase, replace, blur]
     license_plate: [keep, erase, replace, blur]
-    transit_sign: [keep, erase, replace, blur]
+    transit_sign: [keep, erase_text, erase, replace, blur]
     parcel_mail: [keep, erase, replace, blur]
     delivery_sticker: [keep, erase, replace, blur]
     receipt: [keep, erase, replace, blur]
@@ -325,7 +353,10 @@ clip:
 text_scan:
   det_score: 0.5           # 글자 상자 점수 기준
   min_box_h: 8             # 글자 상자 높이 최소 (작업 사본 픽셀)
-  merge_gap: 1.0           # 글자 상자끼리 (줄 높이 × 이 값) 안에 있으면 한 묶음
+  merge_gap: 1.0           # 같은 줄(세로로 절반 이상 겹침): 가로 틈이 (작은 줄 높이 × 이 값) 이하면 한 묶음
+  line_gap: 0.6            # 위아래 줄(가로로 겹침): 세로 틈이 (작은 줄 높이 × 이 값) 이하면 한 묶음
+  max_height_ratio: 2.0    # 글자 높이가 이 배 넘게 다르면 따로 (멀리 있는 큰 간판·작은 글자를 잇지 않게)
+  max_group_area: 0.05     # 묶음 하나의 최대 면적 (사진 면적 대비). 넘으면 더 엄격하게 나누고, 그래도 크면 글자 상자 하나씩
   skip_overlap: 0.5        # 묶음 면적의 이만큼이 기존 요소 안이면 버림 (창밖 풍경은 제외하고 봄)
   max_candidates: 20       # 사진당 후보 수 상한 (면적 큰 순)
   expand: 0.15             # 묶음 상자를 이만큼 넓혀 후보 상자로
@@ -357,9 +388,29 @@ ocr:
   retry_max_upscale: 8.0
 
 # 마스크 넓히기 (작업 사본 기준 픽셀)
+# SAM 윤곽 마스크 (2단계 mask 단계에서 상자 → 물체 윤곽). 실패하면 상자 마스크로 대체하고 사유 기록.
+# transformers SamModel (SAM 1). sam.model만 바꾸면 ViT-B/L/H 교체. 가중치는 hf_cache (download_models.py)
+sam:
+  enabled: true
+  model: facebook/sam-vit-huge       # facebook/sam-vit-base | facebook/sam-vit-large | facebook/sam-vit-huge
+  batch: 16                # 한 번에 넣을 상자 수 (이미지 임베딩은 사진당 1번)
+  classes: [shop_sign, transit_sign, address_sign, apt_unit, license_plate, receipt, ticket, parcel_mail,
+            delivery_sticker, medicine, id_badge, id_document, payment_card, screen, manual_region]
+  # 품질 안전장치 (하나라도 걸리면 그 후보 탈락, 세 후보 모두 탈락이면 상자 마스크)
+  min_score: 0.80          # SAM 예측 품질 점수
+  min_box_fill: 0.20       # 마스크 면적 / 상자 면적이 이보다 작음 (너무 작음)
+  max_outside: 0.15        # 마스크 중 상자(10% 넓힘) 밖 비율이 이보다 큼 (넘침)
+  box_margin: 0.10
+  max_fragments: 1         # 마스크의 2% 이상인 조각 수가 이보다 많음 (흩어짐)
+  fragment_min: 0.02
+  min_largest: 0.85        # 가장 큰 조각 / 전체가 이보다 작음
+  dilate_ratio: 0.01       # 쓸 때 가장자리 넓히기 (상자 짧은 변 대비)
+  dilate_min_px: 3
+
 mask:
   dilate:
     text: 6
+    text_in: 6             # 글자만 지우기 (간판 윤곽 안 글자 다각형)
     bbox: 4
     ellipse: 4
     lines: 4
@@ -442,7 +493,7 @@ process:
     ocr_min_conf: 0.6        # 처리한 영역에서 이 확신도 이상으로
     min_chars: 2             # 글자(한글·영문·숫자)가 2개 이상 읽히면 그 후보는 탈락
     mask_overlap: 0.5        # OCR 줄이 마스크와 이만큼 겹칠 때만 (마스크 밖 원래 글자는 무시)
-    max_attempts: 3          # 사진 전체 재분석 횟수 (요소별 재시도 포함)
+    max_attempts: 5          # 사진 전체 재분석 횟수 (요소별 재시도 포함). 사다리의 블러 앞 단계(간판 최대 5개)를 모두 쓸 수 있게
     dilate_step: 8           # 지우기 재시도 때 마스크를 넓히는 폭 (원본 픽셀)
     reanalyze: true          # 처리한 사진 전체를 2단계로 다시 분석해 전후 점수 비교
     recapture_iou: 0.3       # 재분석 요소가 처리한 영역과 이만큼 겹치거나

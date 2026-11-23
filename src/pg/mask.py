@@ -1,6 +1,10 @@
-"""4단계: 마스크 규칙 (SAM 안 씀). PIL + numpy만 사용.
+"""4단계: 마스크 규칙. PIL + numpy (+ SAM 윤곽은 pg.segment).
 
-- 얼굴: 상자 안 타원                                           (mask_type = ellipse)
+- SAM 대상(config sam.classes: 간판·판·문서·카드·화면·직접 그린 영역)은 상자 대신 물체 윤곽  (mask_type = sam)
+  윤곽 검사에 실패하면 아래 규칙의 상자 마스크 (사유는 mask 단계 메모 '윤곽 n / 상자 대체 m')
+  문서 민감한 줄은 줄 띠 그대로, '전체 교체'(region="whole")일 때만 윤곽
+- region="text": 글자만 지우기 — 요소의 글자 다각형 (윤곽 안)                      (mask_type = text_in)
+- 얼굴: 상자 안 타원 (faces.mask: sam이면 윤곽)                 (mask_type = ellipse)
 - 판·간판(mask.bbox_expand 클래스): 글자만이 아니라 판 통째로 상자 + 비율 넓히기  (mask_type = bbox)
 - 문서류·결제 카드(line_classes): 민감한 줄이 있으면 그 줄 높이의 띠(문서 폭 전체) (mask_type = lines),
   민감한 줄이 없으면 상자. 줄 기록(text_lines)이 없는 예전 파일은 글자 다각형      (mask_type = text)
@@ -17,6 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from pg.schema import Element
+from pg.segment import load_outline, outline_path, sam_dilate_px, save_outline, segment_elements, text_mask, uses_sam
 
 
 def dilate(mask: np.ndarray, d: int) -> np.ndarray:
@@ -88,11 +93,24 @@ def line_bands(e: Element, cfg: dict[str, Any]) -> list[list[float]]:
 
 def element_mask(e: Element, size: tuple[int, int], cfg: dict[str, Any],
                  region: str | None = None) -> tuple[np.ndarray, str]:
-    """region="whole"이면 종류와 상관없이 상자 전체 (얼굴은 타원 그대로)."""
+    """region="whole"이면 전체 (SAM 윤곽이 있으면 윤곽, 없으면 상자. 얼굴은 타원 그대로).
+    region="text"면 글자 다각형만 (없으면 전체). 윤곽은 e.mask 옆 *_outline.png (절대 경로일 때만),
+    e.mask_type이 "bbox"면 윤곽을 쓰지 않는다 (윤곽 실패, 또는 직접 그린 영역에서 '그린 네모 전체')."""
     W, H = size
+    outline = load_outline(e, size) if (uses_sam(e, cfg) and e.mask_type != "bbox") else None
+    if region == "text":
+        t = text_mask(e, size)
+        if t.any():
+            if outline is not None:
+                t &= dilate(outline, 2 * sam_dilate_px(e.bbox, cfg))
+            d = int(((cfg.get("mask", {}) or {}).get("dilate", {}) or {}).get("text_in", 0))
+            return dilate(t, d), "text_in"
+        region = "whole"                                # 글자 다각형이 없으면 전체
     mtype = mask_type_for(e, cfg)
     if region == "whole" and mtype != "ellipse" and e.bbox:
         mtype = "bbox"
+    if outline is not None and (mtype == "bbox" or (mtype == "ellipse" and e.cls == "face")):
+        return dilate(outline, sam_dilate_px(e.bbox, cfg)), "sam"
     canvas = Image.new("L", (W, H), 0)
     draw = ImageDraw.Draw(canvas)
     if mtype == "text":
@@ -114,25 +132,53 @@ def element_mask(e: Element, size: tuple[int, int], cfg: dict[str, Any],
 
 
 class MaskStage:
-    """마스크는 image_path(작업 사본)와 같은 폴더의 masks/ 에 저장한다. 원본 사진 경로를 넘기지 말 것."""
+    """마스크는 image_path(작업 사본)와 같은 폴더의 masks/ 에 저장한다. 원본 사진 경로를 넘기지 말 것.
+    SAM 대상은 윤곽을 masks/{id}_{cls}_outline.png 로 (검사 실패면 저장하지 않고 상자 마스크).
+    segmenter: 가짜 SAM (테스트·PC 데모). None이면 config sam.model (처음 쓸 때 로드)."""
     name = "mask"
 
-    def __init__(self):
+    def __init__(self, segmenter=None):
+        self.segmenter = segmenter
         self.extras: dict[str, Any] = {}
 
     def __call__(self, image_path: Path, elements: list[Element], cfg: dict[str, Any]) -> list[Element]:
         self.extras = {}
         image_path = Path(image_path)
         with Image.open(image_path) as im:
-            size = im.size
-        out_dir = image_path.parent / "masks"
+            rgb = np.asarray(im.convert("RGB"))
+        size = (rgb.shape[1], rgb.shape[0])
+        out_dir = (image_path.parent / "masks").resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
+        outlines = segment_elements(rgb, elements, cfg, self.segmenter)
+        ok, fails = 0, []
         for e in elements:
             if not e.bbox and not e.text_polygons:
                 continue
-            m, mtype = element_mask(e, size, cfg)
             name = f"{e.id:02d}_{e.cls}.png"
+            e.mask = str(out_dir / name)                # 계산하는 동안만 절대 경로 (윤곽 파일 위치)
+            e.mask_type = ""
+            op = outline_path(e)
+            if e.id in outlines:
+                outline, note = outlines[e.id]
+                if outline is not None:
+                    save_outline(outline, op)
+                    ok += 1
+                else:
+                    if op.exists():
+                        op.unlink()                     # 지난 실행의 윤곽이 남지 않게
+                    fails.append((e.id, note))
+            m, mtype = element_mask(e, size, cfg)
             Image.fromarray((m * 255).astype(np.uint8), "L").save(out_dir / name)
             e.mask = f"masks/{name}"
             e.mask_type = mtype
+        if outlines:
+            reasons: dict[str, list[int]] = {}
+            for eid, why in fails:
+                reasons.setdefault(why, []).append(eid)
+            tail = "; ".join(f"{', '.join(f'#{i}' for i in ids)} {why}" for why, ids in reasons.items())
+            self.extras["note"] = f"윤곽 {ok} / 상자 대체 {len(fails)}" + (f" ({tail})" if tail else "")
+            self.extras["outline"] = {"ok": ok, "box": len(fails),
+                                      "fallback": {str(i): why for i, why in fails}}
+            if any(why.startswith("SAM 사용 불가") for _, why in fails):
+                self.extras["warnings"] = [next(w for _, w in fails if w.startswith("SAM 사용 불가"))]
         return elements

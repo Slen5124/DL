@@ -21,7 +21,7 @@ ALL_CLASSES = GDINO_CLASSES + MODULE_CLASSES
 
 SOURCES = ["grounding_dino", "qr", "face", "scene", "text_scan", "manual"]   # text_scan: 글자 위치 찾기로 찾은 후보
 RISK_TIERS = ["confirmed", "inferred", "weak"]   # 확정 위험 / 추정 위험(확인 필요) / 약한 후보
-ACTIONS = ["keep", "erase", "replace", "blur", "fake_qr", "review"]
+ACTIONS = ["keep", "erase", "erase_text", "replace", "blur", "fake_qr", "review"]   # erase_text: 간판 글자만 지우기
 AXES = ["location", "identity"]
 
 

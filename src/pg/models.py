@@ -176,10 +176,51 @@ def clip_logits(model_id: str, images: Sequence, texts: Sequence[str], batch: in
     return np.concatenate(out, axis=0)
 
 
+# ---------------- SAM (윤곽 마스크) ----------------
+
+def get_sam(model_id: str):
+    """transformers SamModel (SAM 1: facebook/sam-vit-base|large|huge). 설치된 버전 그대로 사용."""
+    key = ("sam", model_id)
+    if key not in _CACHE:
+        from transformers import SamModel, SamProcessor
+        proc = SamProcessor.from_pretrained(model_id)
+        model = SamModel.from_pretrained(model_id).to(device()).eval()
+        _CACHE[key] = (proc, model)
+    return _CACHE[key]
+
+
+def sam_segment(model_id: str, rgb: np.ndarray, boxes: Sequence[Sequence[float]],
+                batch: int = 16) -> list[tuple[np.ndarray, np.ndarray]]:
+    """사진 한 장 + 상자 여러 개 → 상자마다 (후보 마스크 3장 bool (3, H, W), 예측 품질 점수 (3,)).
+    이미지 임베딩은 한 번만 계산하고 상자는 batch개씩 넣는다."""
+    import torch
+    from PIL import Image
+    if len(boxes) == 0:
+        return []
+    proc, model = get_sam(model_id)
+    pil = Image.fromarray(rgb)
+    base = proc(images=pil, return_tensors="pt").to(model.device)
+    with torch.inference_mode():
+        emb = model.get_image_embeddings(base["pixel_values"])
+    out: list[tuple[np.ndarray, np.ndarray]] = []
+    for i in range(0, len(boxes), batch):
+        chunk = [[float(v) for v in b] for b in boxes[i:i + batch]]
+        inp = proc(images=pil, input_boxes=[chunk], return_tensors="pt").to(model.device)
+        inp.pop("pixel_values", None)
+        with torch.inference_mode():
+            res = model(image_embeddings=emb, multimask_output=True, **inp)
+        masks = proc.image_processor.post_process_masks(
+            res.pred_masks.cpu(), inp["original_sizes"].cpu(), inp["reshaped_input_sizes"].cpu())[0]
+        scores = res.iou_scores.float().cpu().numpy()[0]
+        for k in range(len(chunk)):
+            out.append((masks[k].numpy().astype(bool), scores[k]))
+    return out
+
+
 # ---------------- YuNet ----------------
 
 def yunet_detect(model_path: str | Path, bgr: np.ndarray, score_th: float, nms: float,
-                 top_k: int) -> list[tuple[list[float], float]]:
+                 top_k: int) -> list[tuple[list[float], float, list[list[float]]]]:
     import cv2
     path = project_path(model_path)
     key = ("yunet", str(path))
@@ -194,7 +235,9 @@ def yunet_detect(model_path: str | Path, bgr: np.ndarray, score_th: float, nms: 
     _, faces = det.detect(bgr)
     if faces is None:
         return []
-    return [([float(f[0]), float(f[1]), float(f[0] + f[2]), float(f[1] + f[3])], float(f[14])) for f in faces]
+    # (상자, 확신도, 5점 [오른눈, 왼눈, 코끝, 입 오른쪽, 입 왼쪽] — 사람 기준 좌우)
+    return [([float(f[0]), float(f[1]), float(f[0] + f[2]), float(f[1] + f[3])], float(f[14]),
+             [[float(f[4 + 2 * k]), float(f[5 + 2 * k])] for k in range(5)]) for f in faces]
 
 
 # ---------------- PaddleOCR 3.x ----------------

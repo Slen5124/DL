@@ -109,14 +109,15 @@ def test_mirror_needs_hangul_or_pattern(tmp_path, flipped_text, accepted):
 
 def test_demo_stage_tiers(sess):
     tiers = {i: c["tier"] for i, c in sess.choices.items()}
-    assert tiers == {1: "inferred", 2: "confirmed", 3: "weak", 4: "weak", 5: "confirmed"}   # 4: 가장자리 스티커
+    # 4: 가장자리 스티커, 6: 글자 줄이 있는 간판 (가짜 데모에 추가)
+    assert tiers == {1: "inferred", 2: "confirmed", 3: "weak", 4: "weak", 5: "confirmed", 6: "confirmed"}
 
 
 def test_add_manual_from_fractions_and_remove(sess):
     W, H = sess.work_size
-    mid = L.add_manual_frac(sess, 0.75, 0.5, 0.25, 0.1, CFG)                   # 거꾸로 끌어도 정렬
+    mid = L.add_manual_frac(sess, 0.45, 0.3, 0.25, 0.1, CFG)                   # 거꾸로 끌어도 정렬 (사진의 4%)
     m = next(x for x in sess.manual if x.id == mid)
-    assert m.bbox == [0.25 * W, 0.1 * H, 0.75 * W, 0.5 * H] and m.source == "manual" and m.cls == "manual_region"
+    assert m.bbox == [0.25 * W, 0.1 * H, 0.45 * W, 0.3 * H] and m.source == "manual" and m.cls == "manual_region"
     assert sess.actions[mid] == "replace" and sess.choices[mid]["allowed"] == ["replace", "erase", "blur"]
     assert mid > max(e.id for e in sess.elements) and sess.manual_names[mid] == "직접 1"
     assert L.add_manual_frac(sess, 0.5, 0.5, 0.501, 0.501, CFG) is None       # 너무 작음

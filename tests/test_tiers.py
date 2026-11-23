@@ -115,12 +115,12 @@ def test_document_action_depends_on_sensitive_lines():
     assert default_action(e, CFG) == "replace"                            # 지울 줄이 없으면 전체 새로
 
 
-def test_face_size_decides_replace_or_blur():
+def test_face_size_decides_replace_or_keep():
     big = Element(1, "face", "face", [0, 0, 50, 60], 0.9)                 # 작업 50px, scale 0.5 → 원본 100px
     small = Element(2, "face", "face", [100, 0, 140, 50], 0.9)            # 원본 80px
     a = analyze([big, small], CFG, scale=0.5)
     acts = {e.id: e.action for e in a.elements}
-    assert acts == {1: "replace", 2: "blur"}
+    assert acts == {1: "replace", 2: "replace"}                          # 원본 80px 얼굴도 새로 생성 (예전: 블러)
 
 
 # ---------------- 영어 이름 (weak_clue) ----------------

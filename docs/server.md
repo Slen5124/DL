@@ -56,6 +56,15 @@ export HF_HOME=/workspace/yunhan/DL/hf_cache
 git pull                 # PC에서 push한 최신 코드 받기
 ```
 
+### SAM 윤곽 마스크 (처음 한 번)
+SAM 1 ViT-H(`facebook/sam-vit-huge`, 약 2.5GB)를 hf_cache에 받는다. 설치된 transformers의 SamModel을 그대로 쓴다.
+```bash
+cd /workspace/yunhan/DL && source .venv/bin/activate && export HF_HOME=$PWD/hf_cache
+python -c "import transformers; print(transformers.__version__); from transformers import SamModel, SamProcessor; print('SamModel ok')"
+python scripts/download_models.py --only-sam
+python scripts/smoke_sam.py          # 합성 이미지로 확인 → outputs/smoke_sam/outline.jpg, run_log 한 줄
+```
+
 ## 4. 사진 넣기 (PC → 게이트웨이 → 파드)
 PC (PowerShell):
 ```powershell

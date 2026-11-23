@@ -57,6 +57,8 @@ def load_photo(photo_dir: Path) -> PhotoInput:
     with Image.open(orig) as im:
         original = np.asarray(im.convert("RGB"))
     elements = [Element.from_dict(d) for d in a["elements"]]
+    from pg.segment import resolve_masks
+    resolve_masks(elements, photo_dir)                       # masks/…_outline.png (SAM 윤곽)을 찾을 수 있게
     scores = {ax: float(s["score"]) for ax, s in (a.get("scores", {}) or {}).items()}
     return PhotoInput(photo_dir.name, photo_dir, original, elements, float(img_info.get("scale", 1.0)), scores)
 
@@ -144,7 +146,7 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
                   overrides: Optional[dict[int, str]] = None) -> dict[str, Any]:
     t0 = time.perf_counter()
     summary: dict[str, Any] = {"name": photo_dir.name, "errors": [], "counts": {}, "before": None, "after": None,
-                               "rounds": 0, "fallbacks": 0, "retries": 0}
+                               "rounds": 0, "fallbacks": 0, "retries": 0, "blur_fallback": 0, "processed": 0}
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
         ph = load_photo(photo_dir)
@@ -166,13 +168,17 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
         counts: dict[str, int] = {}
         for r in res.records:
             counts[r["applied"]] = counts.get(r["applied"], 0) + 1
+        from pg.process.core import blur_fallback_summary
+        bf = blur_fallback_summary(res.records)
         summary.update(before=ph.scores_before, after=after, counts=counts, rounds=res.rounds,
                        retries=sum(max(0, r["attempts"] - 1) for r in res.records),
                        fallbacks=sum(1 for r in res.records if r["applied"] != r["action"]),
                        residual=sum(1 for r in res.records if r["residual"]),
-                       tiers=tiers, new_found=len(res.new_found), after_known=res.after_known)
+                       tiers=tiers, new_found=len(res.new_found), after_known=res.after_known,
+                       blur_fallback=bf["count"], processed=bf["processed"])
         report = {
             "image_id": ph.name, "source_dir": str(photo_dir), "scale": ph.scale,
+            "blur_fallback": bf,                    # 품질 지표: 재시도가 다 실패해 블러로 대체된 요소 (단계별 사유 path)
             "original_size": [int(ph.original.shape[1]), int(ph.original.shape[0])],
             "erase_engine": engines.erase_status,
             "actions": {str(k): v for k, v in actions.items()},
@@ -213,7 +219,7 @@ def tier_counts(elements: list[Element], cfg: dict[str, Any]) -> dict[str, int]:
 
 def log_line(s: dict[str, Any]) -> str:
     c = s.get("counts", {})
-    counts = " ".join(f"{k} {c.get(k, 0)}" for k in ["blur", "erase", "replace", "fake_qr"])
+    counts = " ".join(f"{k} {c.get(k, 0)}" for k in ["blur", "erase", "erase_text", "replace", "fake_qr"])
     if s.get("before") and s.get("after"):
         b, a = s["before"], s["after"]
         sc = f"위치 {b['location']:.1f}→{a['location']:.1f} 신원 {b['identity']:.1f}→{a['identity']:.1f}"
@@ -227,7 +233,8 @@ def log_line(s: dict[str, Any]) -> str:
     t = s.get("tiers") or {}
     tiers = f"확정 {t.get('confirmed', 0)} 추정 {t.get('inferred', 0)} 약함 {t.get('weak', 0)} | " if t else ""
     err = "; ".join(s["errors"]) if s["errors"] else "-"
-    return (f"{s['name']} | 처리 {s.get('seconds', 0):.1f}s ({counts}) | 재분석 {s.get('rounds', 0)} "
+    bf = f"★블러 대체 {s.get('blur_fallback', 0)}/{s.get('processed', 0)}"
+    return (f"{s['name']} | {bf} | 처리 {s.get('seconds', 0):.1f}s ({counts}) | 재분석 {s.get('rounds', 0)} "
             f"재시도 {s.get('retries', 0)} 대체 {s.get('fallbacks', 0)} 잔여 {s.get('residual', 0)} | {tiers}{sc} | 오류: {err}")
 
 
@@ -260,6 +267,12 @@ def run(analysis: Path, out: Path, cfg: dict[str, Any], actions_file: Optional[P
         print(line, flush=True)
         _append_log(log_path, [line])
         results.append(s)
+    total = sum(s.get("blur_fallback", 0) for s in results)
+    done = sum(s.get("processed", 0) for s in results)
+    line = (f"== ★블러 대체 합계 {total} / 처리 요소 {done}"
+            f" ({(total / done * 100 if done else 0):.1f}%) | 사진 {len(results)} ==")
+    print(line, flush=True)
+    _append_log(log_path, [line])
     return results
 
 
