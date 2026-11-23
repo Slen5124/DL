@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from fake_gen import gen_image  # 진짜 생성처럼 옅은 무늬 (완전 단색은 '생성 실패'로 탈락)
 from pg.config import load_config
 from pg.process.core import Engines, resolve_actions, run_with_qa
 from pg.process.masks import Patch, composite, context_box, mask_box, original_mask
@@ -33,7 +34,7 @@ def el(i, cls, bbox, **kw):
 
 def solid_replace(color=(255, 0, 0), flagged=False):
     def engine(image, mask, prompt, negative, seeds):
-        return [(Image.new("RGB", image.size, color), flagged) for _ in seeds]
+        return [(gen_image(image.size, color), flagged) for _ in seeds]
     return engine
 
 
@@ -99,7 +100,7 @@ def test_replace_crop_paste_roundtrip():
 
     def engine(image, mask, prompt, negative, seeds):
         seen.update(size=image.size, mask=mask.size, prompt=prompt, negative=negative, seeds=list(seeds))
-        return [(Image.new("RGB", image.size, (255, 0, 0)), False) for _ in seeds]
+        return [(Image.new("RGB", image.size, (255, 0, 0)), False) for _ in seeds]   # 검사 없이 붙이기만 확인
 
     cands, crop_size = replace_candidates(img, m, "shop_sign", engine, CFG, [1, 2, 3])
     assert seen["size"] == seen["mask"] == (512, 512) and "signboard" in seen["prompt"]

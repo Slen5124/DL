@@ -246,6 +246,10 @@ def build_ui(cfg: dict[str, Any], runner: L.Runner) -> gr.Blocks:
             result = gr.Markdown()
             download = gr.DownloadButton("결과 사진 내려받기 (원본 해상도, 메타데이터 없음)", visible=False)
         with gr.Row():
+            slide_faces = gr.Checkbox(label="발표용: 처리 전 사진의 얼굴도 가리기", value=False, interactive=True)
+            slides_btn = gr.Button("발표용 내보내기", variant="secondary")
+        slides_msg = gr.Markdown()
+        with gr.Row():
             confirm = gr.Checkbox(label="정말 지울게요", value=False)
             delete_btn = gr.Button("세션 파일 지우기", variant="stop")
 
@@ -358,6 +362,17 @@ def build_ui(cfg: dict[str, Any], runner: L.Runner) -> gr.Blocks:
 
         preview_btn.click(on_preview, inputs=[sess], outputs=[preview])
         sess.change(lambda: gr.update(visible=False), outputs=[preview])   # 선택이 바뀌면 다시 눌러 보게
+
+        # ---------- 발표용 내보내기 ----------
+        def on_slides(s, faces):
+            if s is None:
+                raise gr.Error("먼저 분석하고 처리하세요.")
+            try:
+                return L.export_slides(s, cfg, faces=bool(faces))
+            except FileNotFoundError as ex:
+                raise gr.Error(str(ex))
+
+        slides_btn.click(on_slides, inputs=[sess, slide_faces], outputs=[slides_msg])
 
         # ---------- 세션 지우기 ----------
         def on_delete(s, ok):

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from fake_gen import gen_image  # 진짜 생성처럼 옅은 무늬 (완전 단색은 '생성 실패'로 탈락)
 from pg import ui_logic as L
 from pg.config import load_config
 from pg.info import risk_tier
@@ -179,7 +180,7 @@ def test_session_hash_follows_edits(sess):
 def collecting_replace():
     def engine(image, mask, prompt, negative, seeds):
         engine.prompts.append(prompt)
-        return [(Image.new("RGB", image.size, (180, 180, 180)), False) for _ in seeds]
+        return [(gen_image(image.size, (180, 180, 180)), False) for _ in seeds]
     engine.prompts = []
     return engine
 

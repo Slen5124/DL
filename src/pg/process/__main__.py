@@ -103,10 +103,16 @@ NEW_COLOR = (0, 180, 230)          # 새로 발견: 하늘색 점선
 def draw_compare(before: np.ndarray, after: np.ndarray, scores_before: dict, scores_after: Optional[dict],
                  cfg: dict[str, Any], out_path: Path, scores_known: Optional[dict] = None,
                  new_found: Optional[list[dict]] = None, tiers: Optional[dict[str, int]] = None,
-                 records: Optional[list[dict]] = None, names: Optional[dict[int, str]] = None) -> None:
+                 records: Optional[list[dict]] = None, names: Optional[dict[int, str]] = None,
+                 redact: Optional[list[dict]] = None) -> None:
     """위: 처리 전 | 처리 후(바뀐 곳 테두리·번호, 새로 발견은 하늘색 점선) / 아래: 바뀐 곳 확대(전|후) 줄.
-    제목에 점수, 등급별 개수, 새로 발견 제외 점수. names: 직접 고른 영역 이름 (id → '직접 1')."""
+    제목에 점수, 등급별 개수, 새로 발견 제외 점수. names: 직접 고른 영역 이름 (id → '직접 1').
+    redact: 발표용 가림 상자 (처리 전 사진 좌표, pg.redact.redact_boxes를 원본 배율로). 처리 전 그림에만 —
+    위쪽 처리 전 사진과 확대 그림의 처리 전 칸. 처리 후 사진은 그대로."""
     from pg.process.compare import changed_regions, compare_sheet
+    if redact:
+        from pg.redact import apply_redaction
+        before = np.asarray(apply_redaction(before, redact, 1.0, cfg))
     width = int(((cfg.get("process", {}) or {}).get("output", {}) or {}).get("compare_width", 1600))
     font, korean = _font(cfg, max(16, width // 60))
     fpath = getattr(font, "path", None) if korean else None
@@ -140,6 +146,15 @@ def draw_compare(before: np.ndarray, after: np.ndarray, scores_before: dict, sco
     sheet.save(out_path)
 
 
+def compare_redaction(elements: list[Element], scale: float, cfg: dict[str, Any]) -> Optional[list[dict]]:
+    """compare.png 처리 전 칸의 발표용 가림 상자 (원본 해상도 좌표). config slides.redact_before가 꺼져 있으면 None."""
+    from pg.redact import redact_boxes, scfg
+    if not scfg(cfg)["redact_before"]:
+        return None
+    f = 1.0 / max(scale, 1e-9)
+    return [{**b, "box": [v * f for v in b["box"]]} for b in redact_boxes(elements, cfg)]
+
+
 # ---------------- 사진 하나 ----------------
 
 def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: Engines,
@@ -163,22 +178,25 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
         after = ({ax: s.score for ax, s in res.after.scores.items()} if res.after is not None else None)
         tiers = tier_counts(ph.elements, cfg)
         draw_compare(ph.original, res.image, ph.scores_before, after, cfg, out_dir / "compare.png",
-                     scores_known=res.after_known, new_found=res.new_found, tiers=tiers, records=res.records)
+                     scores_known=res.after_known, new_found=res.new_found, tiers=tiers, records=res.records,
+                     redact=compare_redaction(ph.elements, ph.scale, cfg))
 
         counts: dict[str, int] = {}
         for r in res.records:
             counts[r["applied"]] = counts.get(r["applied"], 0) + 1
-        from pg.process.core import blur_fallback_summary
+        from pg.process.core import blur_fallback_summary, flat_rejected_count
         bf = blur_fallback_summary(res.records)
+        n_flat = flat_rejected_count(res.records)
         summary.update(before=ph.scores_before, after=after, counts=counts, rounds=res.rounds,
                        retries=sum(max(0, r["attempts"] - 1) for r in res.records),
                        fallbacks=sum(1 for r in res.records if r["applied"] != r["action"]),
                        residual=sum(1 for r in res.records if r["residual"]),
                        tiers=tiers, new_found=len(res.new_found), after_known=res.after_known,
-                       blur_fallback=bf["count"], processed=bf["processed"])
+                       blur_fallback=bf["count"], processed=bf["processed"], flat_rejected=n_flat)
         report = {
             "image_id": ph.name, "source_dir": str(photo_dir), "scale": ph.scale,
             "blur_fallback": bf,                    # 품질 지표: 재시도가 다 실패해 블러로 대체된 요소 (단계별 사유 path)
+            "flat_rejected": n_flat,                # SD 단색 후보(생성 실패·검은 그림)로 탈락한 후보 수
             "original_size": [int(ph.original.shape[1]), int(ph.original.shape[0])],
             "erase_engine": engines.erase_status,
             "actions": {str(k): v for k, v in actions.items()},
@@ -234,6 +252,8 @@ def log_line(s: dict[str, Any]) -> str:
     tiers = f"확정 {t.get('confirmed', 0)} 추정 {t.get('inferred', 0)} 약함 {t.get('weak', 0)} | " if t else ""
     err = "; ".join(s["errors"]) if s["errors"] else "-"
     bf = f"★블러 대체 {s.get('blur_fallback', 0)}/{s.get('processed', 0)}"
+    if s.get("flat_rejected"):
+        bf += f" | 단색 후보 탈락 {s['flat_rejected']}"
     return (f"{s['name']} | {bf} | 처리 {s.get('seconds', 0):.1f}s ({counts}) | 재분석 {s.get('rounds', 0)} "
             f"재시도 {s.get('retries', 0)} 대체 {s.get('fallbacks', 0)} 잔여 {s.get('residual', 0)} | {tiers}{sc} | 오류: {err}")
 
@@ -269,8 +289,9 @@ def run(analysis: Path, out: Path, cfg: dict[str, Any], actions_file: Optional[P
         results.append(s)
     total = sum(s.get("blur_fallback", 0) for s in results)
     done = sum(s.get("processed", 0) for s in results)
+    n_flat = sum(s.get("flat_rejected", 0) for s in results)
     line = (f"== ★블러 대체 합계 {total} / 처리 요소 {done}"
-            f" ({(total / done * 100 if done else 0):.1f}%) | 사진 {len(results)} ==")
+            f" ({(total / done * 100 if done else 0):.1f}%) | 단색 후보 탈락 {n_flat} | 사진 {len(results)} ==")
     print(line, flush=True)
     _append_log(log_path, [line])
     return results
@@ -286,8 +307,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--config", default=None)
     ap.add_argument("--log", default=str(DEFAULT_LOG))
     ap.add_argument("--no-reanalyze", action="store_true", help="사진 전체 재분석 생략 (빠른 확인용)")
+    ap.add_argument("--redact-before", dest="redact", action="store_const", const=True, default=None,
+                    help="compare.png 처리 전 칸의 실제 개인정보를 회색 상자로 가림 (기본 켜짐, config slides)")
+    ap.add_argument("--no-redact", dest="redact", action="store_const", const=False, help="가림 끄기")
+    ap.add_argument("--redact-faces", action="store_true", help="처리 전 칸의 얼굴도 가림")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
+    if args.redact is not None:
+        cfg.setdefault("slides", {})["redact_before"] = args.redact
+    if args.redact_faces:
+        cfg.setdefault("slides", {})["redact_faces"] = True
     if args.no_reanalyze:
         cfg.setdefault("process", {}).setdefault("qa", {})["reanalyze"] = False
     out = Path(args.out) if args.out else Path("outputs") / f"process_{datetime.now():%m%d_%H%M}"

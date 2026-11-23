@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
@@ -430,16 +430,28 @@ def lama_inpaint(path: str | Path, rgb: np.ndarray, mask: np.ndarray) -> np.ndar
 
 # ---------------- 3단계: SD 1.5 인페인팅 ----------------
 
-def get_sd_inpaint(model_id: str, lora_path: str | Path | None = None):
-    """SD 1.5 인페인팅 파이프라인 (한 번 로드해서 재사용). 안전 필터는 켠 그대로.
-    lora_path가 있으면 LoRA를 붙인다 (5단계에서 연결할 자리)."""
-    key = ("sd_inpaint", model_id, str(lora_path) if lora_path else None)
+def sd_load_kwargs(safety_checker: bool = False) -> dict[str, Any]:
+    """from_pretrained에 넘길 안전 필터 인자. 끄면 safety_checker=None, requires_safety_checker=False
+    (config process.replace.safety_checker — 필터가 얼굴·사람 장면을 오탐해 검은 그림을 돌려줌)."""
+    return {} if safety_checker else {"safety_checker": None, "requires_safety_checker": False}
+
+
+def get_sd_inpaint(model_id: str, lora_path: str | Path | None = None, safety_checker: bool = False,
+                   loader: Optional[Callable] = None):
+    """SD 1.5 인페인팅 파이프라인 (한 번 로드해서 재사용). 안전 필터는 기본 끔 (sd_load_kwargs).
+    lora_path가 있으면 LoRA를 붙인다 (5단계에서 연결할 자리). loader: 테스트용 가짜 from_pretrained."""
+    key = ("sd_inpaint", model_id, str(lora_path) if lora_path else None, bool(safety_checker))
     if key not in _CACHE:
-        import torch
-        from diffusers import StableDiffusionInpaintPipeline
         dev = device()
-        pipe = StableDiffusionInpaintPipeline.from_pretrained(
-            model_id, variant="fp16", torch_dtype=torch.float16 if dev == "cuda" else torch.float32)
+        if loader is None:
+            from diffusers import StableDiffusionInpaintPipeline
+            loader = StableDiffusionInpaintPipeline.from_pretrained
+        try:
+            import torch
+            dtype = torch.float16 if dev == "cuda" else torch.float32
+        except ImportError:                       # PC 테스트(가짜 로더, torch 없음)
+            dtype = None
+        pipe = loader(model_id, variant="fp16", torch_dtype=dtype, **sd_load_kwargs(safety_checker))
         pipe = pipe.to(dev)
         pipe.set_progress_bar_config(disable=True)
         if lora_path:
@@ -449,10 +461,11 @@ def get_sd_inpaint(model_id: str, lora_path: str | Path | None = None):
 
 
 def sd_inpaint(model_id: str, image, mask_image, prompt: str, negative: str, seeds: Sequence[int],
-               steps: int = 30, guidance: float = 7.5, lora_path=None, lora_scale: float = 1.0) -> list[tuple[Any, bool]]:
-    """후보 len(seeds)장 생성 → [(PIL 이미지, 안전 필터에 걸렸는지)]."""
+               steps: int = 30, guidance: float = 7.5, lora_path=None, lora_scale: float = 1.0,
+               safety_checker: bool = False) -> list[tuple[Any, bool]]:
+    """후보 len(seeds)장 생성 → [(PIL 이미지, 안전 필터에 걸렸는지)]. 필터를 끄면 항상 False."""
     import torch
-    pipe = get_sd_inpaint(model_id, lora_path)
+    pipe = get_sd_inpaint(model_id, lora_path, safety_checker)
     dev = device()
     gens = [torch.Generator(device=dev).manual_seed(int(s)) for s in seeds]
     n = len(seeds)

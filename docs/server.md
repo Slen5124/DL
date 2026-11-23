@@ -137,3 +137,17 @@ PC에서 합성 사진으로 확인 (정답은 `outputs\label_demo\labels`):
 ```powershell
 .venv\Scripts\python.exe scripts\ui_fake_demo.py --label    # 브라우저: http://127.0.0.1:7861
 ```
+
+### 발표용 내보내기 (처리 전 사진의 실제 개인정보 가림)
+화면에서 처리한 뒤 **[발표용 내보내기]** → 파드 `outputs/slides/<세션>/` 에 `photo_01_side.png`(전후 나란히),
+`_before.jpg`(가림), `_after.jpg`(처리 결과 그대로), `_zooms.png`(바뀐 곳 확대), `_story.png`(6패널) + `panels/`.
+얼굴도 가리려면 옆의 체크. 여러 사진을 한 번에 (파드):
+```bash
+cd /workspace/yunhan/DL && source .venv/bin/activate
+python scripts/export_slides.py --analysis outputs/analyze_XXXX --process outputs/process_XXXX
+python scripts/export_slides.py --session outputs/ui_sessions/1123_120518 outputs/ui_sessions/1123_121036
+# 옵션: --out outputs/slides/이름  --redact-faces  --no-redact(가림 끔)  --no-story
+```
+가져오기는 5절과 같은 방법 (`outputs` 전체 복사 → PC `outputs\<날짜>\slides\`).
+가림은 처리 전 그림에만: 이름·휴대폰·카드번호·주민번호·예약번호, 택배·배달 스티커·화면·표·약 봉투·사원증·신분증·카드의
+주소 줄, 확정·추정 번호판(판 영역). 간판·주소판·정류장·동호수판·가게 전화는 가리지 않는다 (무엇이 위험했는지 보여야 하므로).

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from fake_gen import gen_image  # 진짜 생성처럼 옅은 무늬 (완전 단색은 '생성 실패'로 탈락)
 from pg import ui_logic as L
 from pg.config import load_config
 from pg.process.core import Engines
@@ -122,7 +123,7 @@ def test_run_process_and_new_found_round(sess):
         return analyze([Element(7, "address_sign", "grounding_dino", [300, 230, 380, 280], 0.6, ocr_text="테스트로 12",
                                 ocr_conf=0.95, clip_agree=True)], CFG, scale=1.0), 1.0
 
-    solid = lambda image, mask, prompt, negative, seeds: [(Image.new("RGB", image.size, (200, 200, 200)), False)
+    solid = lambda image, mask, prompt, negative, seeds: [(gen_image(image.size, (200, 200, 200)), False)
                                                           for _ in seeds]
     L.run_process(sess, CFG, Engines(erase=gray_erase, replace=solid, reanalyze=re))
     safe = sess.last["safe"]

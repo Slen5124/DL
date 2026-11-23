@@ -739,13 +739,15 @@ def run_process(sess: Session, cfg: dict[str, Any], engines, fast: bool = False,
     before = {ax: float(v.get("score", 0.0)) for ax, v in sess.scores.items()}
     after = {ax: s.score for ax, s in res.after.scores.items()} if res.after is not None else None
     names = dict(sess.manual_names)
+    from pg.process.__main__ import compare_redaction
     draw_compare(original, res.image, before, after, cfg, out / "compare.png", scores_known=res.after_known,
-                 new_found=res.new_found, tiers=tier_counts(sess.elements, cfg), records=res.records, names=names)
+                 new_found=res.new_found, tiers=tier_counts(sess.elements, cfg), records=res.records, names=names,
+                 redact=compare_redaction(sess.elements, sess.scale, cfg))   # compare.png 처리 전 칸만 (화면 슬라이더는 그대로)
     slider, zooms = change_views(original, res.image, res.records, names, out,
                                  int(_ui(cfg).get("display_max_side", 1400)))
-    from pg.process.core import blur_fallback_summary
+    from pg.process.core import blur_fallback_summary, flat_rejected_count
     sess.last = {"round": sess.round, "safe": safe, "compare": out / "compare.png", "before": before, "after": after,
-                 "blur_fallback": blur_fallback_summary(res.records),
+                 "blur_fallback": blur_fallback_summary(res.records), "flat_rejected": flat_rejected_count(res.records),
                  "after_known": res.after_known, "new_found": res.new_found, "records": res.records, "names": names,
                  "slider": slider, "zooms": zooms}
     keep = ("safe", "compare", "slider", "zooms")
@@ -805,6 +807,19 @@ def _next_round(sess: Session, res, safe: Path, cfg: dict[str, Any]) -> None:
     sess.scores = {ax: {"score": s.score, "band": s.band, "top_reasons": s.top_reasons}
                    for ax, s in res.after.scores.items()}
     save_actions(sess)
+
+
+# ---------------- 발표용 내보내기 ----------------
+
+def export_slides(sess: Session, cfg: dict[str, Any], faces: bool = False, out_root: Optional[Path] = None) -> str:
+    """지금 세션 결과 → outputs/slides/<세션>/photo_01_* (처리 전은 발표용 가림, 처리 후는 그대로).
+    화면에 보여 줄 짧은 안내 (파일 이름·개수만, 원문 없음)."""
+    from pg.slides import SLIDES_ROOT, export_session
+    res = export_session(sess.dir, cfg, out_root or SLIDES_ROOT, redact_faces=faces)
+    names = ", ".join(p.name for p in res["files"] if p.parent == res["dir"])
+    lines = [f"발표용 그림 {len(res['files'])}개 저장: `{res['dir']}`",
+             f"처리 전 사진에서 가린 곳 {res['redacted']}개{' (얼굴 포함)' if faces else ''}", names]
+    return "  \n".join(lines)
 
 
 # ---------------- 세션 지우기 ----------------

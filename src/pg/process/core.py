@@ -195,6 +195,11 @@ def _save_candidates(cand_dir: Optional[Path], st: ElementState, cands, chosen: 
         Image.fromarray(c.preview).save(cand_dir / f"{st.e.id:02d}_{st.e.cls}_s{c.seed}_{tag}.jpg", quality=90)
 
 
+def flat_rejected_count(records: list[dict[str, Any]]) -> int:
+    """단색 후보(생성 실패)로 탈락한 SD 후보 수 (모든 요소·모든 단계 합)."""
+    return sum(int(s.get("flat_rejected", 0)) for r in records for s in (r.get("steps") or []))
+
+
 def blur_fallback_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     """블러로 대체된 요소 (품질 지표). 사용자가 블러를 고른 요소는 세지 않는다.
     {"count", "processed"(처리한 요소 수), "elements": [{id, class, requested, path}]}"""
@@ -268,30 +273,40 @@ def compute_step(st: ElementState, img: np.ndarray, scale: float, cfg: dict[str,
         cands, st.crop_size = replace_candidates(img, m, st.e.cls, eng.replace, cfg, seeds, prompt=st.prompt,
                                                  context=ctx)
         from pg.process.qa import FakeTextCheck, RegionCheck
-        patches = [c.patch for c in cands]
+        # 단색 후보(생성 실패·안전 필터 검은 그림)는 가짜 글자·영역 OCR 검사 전에 탈락 (검사 대상에서 뺌)
+        n_flat = sum(1 for c in cands if c.flat)
+        if n_flat:
+            log["flat_rejected"] = n_flat
+        live = [i for i, c in enumerate(cands) if not c.black]
+        patches = [cands[i].patch for i in live]
         fakes = [FakeTextCheck(False)] * len(cands)
-        if eng.text_det is not None:
+        checks: list = [None] * len(cands)
+        if eng.text_det is not None and live:
             try:
-                fakes = check_fake_text(img, m, patches, eng.text_det, cfg)
+                for i, fk in zip(live, check_fake_text(img, m, patches, eng.text_det, cfg)):
+                    fakes[i] = fk
             except Exception as ex:           # 글자 위치 찾기 실패 → 검사 없이 진행 (영역 OCR 검사는 그대로)
                 log["fake_text_error"] = " ".join(f"{type(ex).__name__}: {ex}".split())[:200]
-        checks = (check_patches(img, m, patches, eng.ocr, cfg) if eng.ocr is not None
-                  else [None] * len(cands))
+        if eng.ocr is not None and live:
+            for i, chk in zip(live, check_patches(img, m, patches, eng.ocr, cfg)):
+                checks[i] = chk
         scored = []
         for c, chk, fk in zip(cands, checks, fakes):
             chk = chk or RegionCheck(False)
             merged = RegionCheck(chk.fail or fk.fail, chk.residual, chk.texts)
             scored.append((c, merged, seam_score(img, m, c.patch), c.black))
         chosen = choose_candidate(scored)
-        log["candidates"] = [{"seed": c.seed, "black": c.black, "ocr_fail": chk.fail, "fake_text": fk.fail,
+        log["candidates"] = [{"seed": c.seed, "black": c.black, "flat": c.flat, "ocr_fail": chk.fail, "fake_text": fk.fail,
                               "fake_area": round(fk.area_sum, 4), "residual": round(chk.residual, 3),
                               "seam": round(seam, 2)}
                              for (c, _, seam, _), chk, fk in zip(scored, [x or RegionCheck(False) for x in checks], fakes)]
         _save_candidates(cand_dir, st, cands, chosen)
         if chosen is None:
-            n_black = sum(1 for *_, b in scored if b)
+            n_black = sum(1 for c in cands if c.black)          # 안전 필터·단색 합계 (예전과 같은 뜻)
             n_fake = sum(1 for fk in fakes if fk.fail)
             why = []
+            if n_flat:
+                why.append(f"단색 후보(생성 실패) {n_flat}")
             if n_black:
                 why.append(f"검은 이미지 {n_black}")
             if n_fake:

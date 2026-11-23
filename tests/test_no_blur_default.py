@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image
 
+from fake_gen import gen_image  # 진짜 생성처럼 옅은 무늬 (완전 단색은 '생성 실패'로 탈락)
 from pg import ui_logic as L
 from pg.config import load_config
 from pg.process.core import LADDERS, Engines, blur_fallback_summary, run_with_qa
@@ -29,7 +30,7 @@ class RecordingReplace:
     def __call__(self, image, mask, prompt, negative, seeds):
         self.sizes.append(image.size)
         color = (0, 0, 0) if self.fail else (180, 150, 130)
-        return [(Image.new("RGB", image.size, color), self.fail) for _ in seeds]
+        return [(gen_image(image.size, color), self.fail) for _ in seeds]
 
 
 def gray_erase(rgb, mask):

@@ -124,7 +124,7 @@ def fake_replace(image, mask, prompt, negative, seeds):
     for s in seeds:
         rng = np.random.default_rng(int(s))
         arr = np.clip(np.array(base, np.float32) * 0.6 + 80 + rng.normal(0, 12, (image.height, image.width, 3)), 0, 255)
-        out.append((Image.fromarray(arr.astype(np.uint8)).filter(ImageFilter.GaussianBlur(3)), False))
+        out.append((Image.fromarray(arr.astype(np.uint8)).filter(ImageFilter.GaussianBlur(1)), False))   # 무늬가 너무 옅으면 단색 후보로 탈락
     return out
 
 

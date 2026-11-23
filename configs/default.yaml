@@ -467,6 +467,12 @@ process:
     steps: 30
     guidance: 7.5
     feather: 8
+    # SD 안전 필터(NSFW) 끔: 우리 프롬프트는 빈 벽·간판·종이·얼굴뿐인데, 필터가 얼굴·사람이 있는 장면을 오탐해
+    # 검은 그림을 돌려줌 → 교체가 계속 실패해 블러로 대체됨 (v2 104장 처리 때 확인). 로드할 때 경고가 나와도 정상
+    safety_checker: false
+    # 단색 후보(생성 실패) 탈락: 가짜 글자 검사 전에. 마스크 안 평균 밝기 < dark_mean 이고 표준편차 < dark_std (검은 그림),
+    # 또는 후보 전체 표준편차 < any_std (한 가지 색으로 칠해진 그림)
+    flat: {dark_mean: 12, dark_std: 6, any_std: 1.0}
     lora_path: null          # switches.use_lora=true일 때 읽을 LoRA (5단계에서 연결)
     lora_scale: 0.8
     prompts:
@@ -533,3 +539,23 @@ ui:
   manual_cover: 0.5          # 요소 상자의 이만큼이 직접 고른 영역 안이면 예상 점수에서 처리된 것으로 봄
   display_max_side: 1400     # 화면의 그리기 판 사진 크기 (긴 변)
   drag_min_px: 6             # 이보다 적게 움직이면 클릭(유지 ↔ 처리), 많이 움직이면 영역 그리기
+
+# ---------------------------------------------------------------------------
+# 발표용 가림·내보내기 (src/pg/redact.py, src/pg/slides.py, scripts/export_slides.py)
+# '처리 전' 사진을 보여 주는 그림(make_story, compare.png, 발표용 내보내기)에만 회색 상자 + "실제 정보 가림".
+# 처리 후 사진(safe.jpg)과 analysis.json·report.json은 건드리지 않는다.
+# ---------------------------------------------------------------------------
+slides:
+  redact_before: true        # 기본 켜짐 (--no-redact로 끔)
+  redact_faces: false        # 얼굴도 가리기 (--redact-faces)
+  # 원래 공개된 정보 → 가리지 않음 (무엇이 위험했는지 보여야 하므로)
+  public_classes: [shop_sign, address_sign, transit_sign, apt_unit]
+  # 번호판: 모르는 사람 차 번호는 신원 정보(vehicle_plate) → 확정·추정이면 판 영역(SAM 윤곽 상자, 없으면 요소 상자)을 가림.
+  # 약한 후보는 가리지 않음
+  plate_classes: [license_plate]
+  # 이 클래스에서 나온 주소 줄(도로명·동호수·동 이름)은 개인 주소로 보고 가림 (영수증 가게 주소는 아님)
+  address_classes: [parcel_mail, delivery_sticker, screen, ticket, medicine, id_badge, id_document, payment_card]
+  pad_px: 3                  # 작업 사본 좌표 여유 (붙은 줄은 상자 하나로 합침)
+  color: [128, 128, 128]
+  label: "실제 정보 가림"
+  label_en: "redacted"       # 한글 폰트가 없을 때

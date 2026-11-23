@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
+from fake_gen import gen_image  # 진짜 생성처럼 옅은 무늬 (완전 단색은 '생성 실패'로 탈락)
 from pg import ui_logic as L
 from pg.config import load_config
 from pg.detect.face import FaceStage, landmarks_ok
@@ -215,7 +216,7 @@ def recapture(cfg):
 
 
 def solid(image, mask, prompt, negative, seeds):
-    return [(Image.new("RGB", image.size, (90, 90, 90)), False) for _ in seeds]
+    return [(gen_image(image.size, (90, 90, 90)), False) for _ in seeds]
 
 
 def gray_erase(rgb, mask):

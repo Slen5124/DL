@@ -3,6 +3,9 @@
     python scripts/make_story.py --analysis outputs/smoke_1116_1500/street \
         --process outputs/process_1116_1600/street --out outputs/story/street.png
     옵션: --blur-faces-all (모든 패널의 얼굴 블러), --show-text (OCR 원문·정보 값 표시, 기본은 종류만)
+          --redact-before (기본 켜짐) / --no-redact: 처리 전 사진이 나오는 패널(1·2·3·5)의 실제 개인정보를
+          회색 상자 "실제 정보 가림"으로 (pg.redact, config slides). --redact-faces: 얼굴도 가림
+          --process 에 4단계 세션의 round 폴더(report.json·safe.jpg)도 줄 수 있다
 
 패널: 1 원본 / 2 탐지 / 3 글자 읽기·정보 / 4 점수 / 5 처리 계획 / 6 결과
 등급 표시: 확정 = 실선, 추정(확인 필요) = 점선 + "추정?", 약한 후보 = 회색 가는 선. 거울 글자를 뒤집어 읽은 요소는 "거울".
@@ -27,8 +30,8 @@ HEAD_H = 86
 
 SOURCE_COLORS = {"grounding_dino": (245, 130, 0), "qr": (150, 60, 200), "face": (30, 120, 230),
                  "scene": (20, 160, 80), "text_scan": (0, 170, 190)}
-ACTION_COLORS = {"erase": (230, 50, 50), "replace": (150, 60, 200), "blur": (30, 120, 230),
-                 "fake_qr": (20, 160, 80)}
+ACTION_COLORS = {"erase": (230, 50, 50), "erase_text": (245, 140, 0), "replace": (150, 60, 200),
+                 "blur": (30, 120, 230), "fake_qr": (20, 160, 80)}
 GRAY = (128, 128, 128)
 WEAK = (165, 165, 165)
 SENSITIVE = (225, 50, 50)
@@ -43,7 +46,8 @@ INFO_LABELS = {  # 정보 종류 (값은 쓰지 않음)
     "card_masked": ("가려진 카드번호", "masked card no."), "weak_clue": ("약한 동네 단서", "weak place clue"),
 }
 TIER_LABELS = {"confirmed": ("확정", "confirmed"), "inferred": ("추정?", "inferred?"), "weak": ("약한 후보", "weak")}
-ACTION_LABELS = {"erase": ("지우기", "erase"), "replace": ("교체", "replace"), "blur": ("블러", "blur"),
+ACTION_LABELS = {"erase": ("지우기", "erase"), "erase_text": ("글자만 지우기", "text erase"),
+                 "replace": ("교체", "replace"), "blur": ("블러", "blur"),
                  "fake_qr": ("가짜 QR", "fake QR"), "keep": ("유지", "keep")}
 SOURCE_LABELS = {"grounding_dino": ("위험물(G-DINO)", "objects (G-DINO)"), "qr": ("QR·바코드", "QR/barcode"),
                  "face": ("얼굴", "face"), "scene": ("창밖", "window view"), "text_scan": ("글자 찾기", "text scan")}
@@ -120,7 +124,7 @@ def load_inputs(analysis_dir: Path, process_dir: Optional[Path]) -> dict[str, An
         work_img = im.convert("RGB")
     report, safe = None, None
     if process_dir is not None and (process_dir / "report.json").exists():
-        report = _read_json(process_dir / "report.json")
+        report = normalize_report(_read_json(process_dir / "report.json"))
         if (process_dir / "safe.jpg").exists():
             with Image.open(process_dir / "safe.jpg") as im:
                 safe = im.convert("RGB")
@@ -128,6 +132,18 @@ def load_inputs(analysis_dir: Path, process_dir: Optional[Path]) -> dict[str, An
             "reclassified": (a.get("run", {}) or {}).get("reclassified", {}) or {},
             "scale": float(info.get("scale", 1.0)), "work": work_img, "masks_dir": analysis_dir / "masks",
             "report": report, "safe": safe}
+
+
+def normalize_report(rep: dict) -> dict:
+    """4단계 세션 round 폴더의 report.json(before·after·after_known·actions 최상위)을 3단계 형식으로."""
+    rep = dict(rep or {})
+    if "scores" not in rep and ("before" in rep or "after" in rep):
+        rep["scores"] = {"before": rep.get("before"), "after": rep.get("after"), "after_known": rep.get("after_known")}
+    if "kept" not in rep and rep.get("actions"):
+        rep["kept"] = [int(k) for k, v in rep["actions"].items() if v == "keep"]
+    if "elements" not in rep and rep.get("records") is not None:
+        rep["elements"] = rep["records"]
+    return rep
 
 
 # ---------------- 공용 그리기 ----------------
@@ -383,7 +399,7 @@ def p5_plan(st: Story, base: Image.Image, inp: dict, body_h: int) -> Image.Image
             st.text(d, (b[0], max(0, b[1] - 22)), f"#{e['id']} {st.t(ACTION_LABELS[act])}{tag}", size=14,
                     fill=(255, 255, 255), bg=ACTION_COLORS[act])
     x = 6
-    for act in ["erase", "replace", "blur", "fake_qr"]:
+    for act in ["erase", "erase_text", "replace", "blur", "fake_qr"]:
         w, _ = st.text(d, (x, img.height - 30), st.t(ACTION_LABELS[act]), size=15, fill=(255, 255, 255),
                        bg=ACTION_COLORS[act])
         x += w + 6
@@ -433,7 +449,10 @@ def p6_result(st: Story, inp: dict, body_h: int, blur_all: bool) -> Image.Image:
 # ---------------- 전체 ----------------
 
 def make_story(analysis_dir: Path, process_dir: Optional[Path], out_path: Path, blur_faces_all: bool = False,
-               show_text: bool = False, cfg: Optional[dict] = None, font_path: Path = FONT_PATH) -> dict[str, Any]:
+               show_text: bool = False, cfg: Optional[dict] = None, font_path: Path = FONT_PATH,
+               redact: Optional[bool] = None, redact_faces: Optional[bool] = None) -> dict[str, Any]:
+    """redact: 처리 전 사진 패널(1·2·3·5) 발표용 가림 (None이면 config slides.redact_before, 기본 켜짐).
+    6번(처리 후)은 가리지 않는다."""
     analysis_dir = Path(analysis_dir)
     process_dir = Path(process_dir) if process_dir else None
     out_path = Path(out_path)
@@ -448,6 +467,10 @@ def make_story(analysis_dir: Path, process_dir: Optional[Path], out_path: Path, 
     inp = load_inputs(analysis_dir, process_dir)
     st = Story(show_text, font_path)
     base = blur_faces(inp["work"], inp["elements"]) if blur_faces_all else inp["work"]
+    from pg.redact import redact_boxes, apply_redaction, scfg
+    redact = scfg(cfg)["redact_before"] if redact is None else redact
+    redacted = redact_boxes(inp["elements"], cfg, redact_faces, base_dir=analysis_dir) if redact else []
+    base = apply_redaction(base, redacted, 1.0, cfg) if redacted else base     # 작업 사본 좌표 그대로
     body_h = min(int(round((PANEL_W - 20) * base.height / base.width)) + 10, int(PANEL_W * 1.5))
     body_h = max(body_h, 520)                           # 점수 패널이 들어갈 최소 높이
 
@@ -476,7 +499,7 @@ def make_story(analysis_dir: Path, process_dir: Optional[Path], out_path: Path, 
         d.line([(c * PANEL_W, 0), (c * PANEL_W, sheet.height)], fill=(220, 220, 220), width=2)
     d.line([(0, ph), (sheet.width, ph)], fill=(220, 220, 220), width=2)
     sheet.save(out_path)
-    return {"out": out_path, "panels": saved, "drawn": st.drawn, "korean": st.korean}
+    return {"out": out_path, "panels": saved, "drawn": st.drawn, "korean": st.korean, "redacted": len(redacted)}
 
 
 def main() -> None:
@@ -486,9 +509,13 @@ def main() -> None:
     ap.add_argument("--out", required=True, help="출력 png 경로 (같은 폴더 panels/ 에 낱장도 저장)")
     ap.add_argument("--blur-faces-all", action="store_true", help="모든 패널의 얼굴 블러 (발표용)")
     ap.add_argument("--show-text", action="store_true", help="OCR 원문·정보 값도 표시 (기본은 종류만)")
+    ap.add_argument("--redact-before", dest="redact", action="store_const", const=True, default=None,
+                    help="처리 전 패널의 실제 개인정보를 회색 상자로 가림 (기본 켜짐)")
+    ap.add_argument("--no-redact", dest="redact", action="store_const", const=False, help="가림 끄기")
+    ap.add_argument("--redact-faces", action="store_true", default=None, help="처리 전 패널의 얼굴도 가림")
     args = ap.parse_args()
     res = make_story(Path(args.analysis), Path(args.process) if args.process else None, Path(args.out),
-                     args.blur_faces_all, args.show_text)
+                     args.blur_faces_all, args.show_text, redact=args.redact, redact_faces=args.redact_faces)
     print(f"저장: {res['out']}  (낱장 {len(res['panels'])}장: {res['out'].parent / 'panels'})"
           f"{'' if res['korean'] else '  * 한글 폰트 없음 → 영문 (models/fonts/NanumGothic.ttf)'}")
 

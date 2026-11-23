@@ -98,6 +98,10 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
   - 재시도: replace 시드1 → 시드2 → 넓혀서 LaMa → 더 넓혀서 LaMa → 블러 / 얼굴 시드1 → 시드2 → 더 넓게 잘라 → 블러 /
     erase 넓히기 2번 → SD 교체 → 블러 / 가짜 QR → LaMa → 블러. 재분석 최대 4회.
     블러로 대체된 요소 = 품질 지표 (report.json blur_fallback, run_log '★블러 대체 n/처리 m', 마지막 줄 합계)
+  - SD 안전 필터 끔(process.replace.safety_checker: false — 얼굴·사람 장면을 오탐해 검은 그림을 돌려줬음).
+    단색 후보(마스크 안 평균 밝기 12 미만·표준편차 6 미만, 또는 생성 그림 전체 표준편차 1 미만, process.replace.flat)는
+    가짜 글자 검사 전에 탈락 → 다음 시드. report.json flat_rejected, run_log '단색 후보 탈락 n'.
+    테스트 가짜 생성 그림은 tests/fake_gen.py(옅은 무늬, 완전 단색이면 탈락하므로)
   - SD 후보는 가짜 글자 검사(글자 위치 찾기, 마스크 안 면적 1%·0.4%)로 탈락. 재분석의 새 요소는 new_found로 기록만,
     점수 after / after_known(새로 발견 제외)
   - LaMa는 models/big-lama.pt, config 해시(sha256 없으면 md5)가 다르면 Telea로 대체
@@ -124,6 +128,15 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
     EXIF 회전 반영 좌표, 넘길 때·고칠 때마다 자동 저장, 글자 메모 칸 없음, 정답 폴더는 프로젝트 안만, labels/ git 제외
   - gradio State 변경 감지는 해시 기준 → Session·LabelSession은 내용 기준 __hash__ (제자리 수정도 카드 다시 그림)
   - 접속: 파드 앱 → 게이트웨이 kubectl port-forward 17860:7860 → PC ssh -L 7860:127.0.0.1:17860 (docs/server.md 7절)
+- 발표용 가림·내보내기 (발표는 정성적 전후 사진 중심): src/pg/redact.py, src/pg/slides.py, config slides
+  - '처리 전' 그림에만 회색 상자 + "실제 정보 가림": 이름·휴대폰(가려진 번호 포함)·카드번호·주민번호·예약번호·
+    결제 카드 숫자/이름 줄·숫자 8자리 이상 줄, 문서류(slides.address_classes)의 주소 줄. 줄 위치는 text_lines,
+    못 찾으면 요소 상자. 번호판(plate_classes)은 확정·추정이면 판 영역(SAM 윤곽 상자, 없으면 요소 상자), 약한 후보는 안 가림.
+    간판·주소판·정류장·동호수판(public_classes)과 가게 전화·영수증 가게 이름/주소는 안 가림.
+    얼굴은 --redact-faces. 처리 후 사진(safe.jpg)·analysis.json·report.json은 건드리지 않음
+  - make_story·compare.png(3단계 CLI·4단계 round)·내보내기 모두 기본 켜짐(--no-redact로 끔). 4단계 화면 슬라이더는 원본 그대로
+  - 4단계 '발표용 내보내기' 버튼 → outputs/slides/<세션>/photo_01_{side,before,after,zooms,story}.* (+ panels/),
+    여러 장은 scripts/export_slides.py. 파일 이름은 번호만 (원래 사진 이름 안 씀), after는 safe.jpg 그대로 복사
 - 이후: 5단계 LoRA, 6단계 증류, 7단계 평가
 
 ## 자주 쓰는 명령
@@ -135,7 +148,9 @@ python -m pg.analyze --dir 사진폴더            # 사진 → 탐지·OCR·마
 bash scripts/smoke_pod.sh 사진폴더             # 파드 빠른 확인 + PaddleOCR 캐시 위치 확인
 python -m pg.process --analysis outputs/smoke_XXXX   # 3단계 처리 (safe.jpg, compare.png, report.json)
 bash scripts/smoke_pod_process.sh outputs/smoke_XXXX  # 파드 3단계 빠른 확인
-python scripts/make_story.py --analysis <2단계 사진 폴더> --process <3단계 사진 폴더> --out outputs/story/x.png  # 발표용 6패널
+python scripts/make_story.py --analysis <2단계 사진 폴더> --process <3단계 사진 폴더> --out outputs/story/x.png  # 발표용 6패널 (처리 전 가림 기본)
+python scripts/export_slides.py --analysis <2단계 폴더> --process <3단계 폴더>   # 발표용 묶음 (outputs/slides/MMDD_HHMM)
+python scripts/export_slides.py --session outputs/ui_sessions/<세션> ...         # 4단계 세션 여러 개
 python -m pg.app                                      # 4단계 화면 (127.0.0.1:7860, --no-preload)
 python scripts/ui_fake_demo.py                        # 4단계 화면을 모델 없이 PC에서 확인 (127.0.0.1:7861)
 python scripts/smoke_sam.py                           # 파드 SAM 윤곽 빠른 확인 (합성 이미지, outputs/smoke_sam)

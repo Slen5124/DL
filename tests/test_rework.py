@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from fake_gen import gen_image  # 진짜 생성처럼 옅은 무늬 (완전 단색은 '생성 실패'로 탈락)
 from pg.config import load_config
 from pg.detect.text_scan import TextScanStage, group_boxes
 from pg.models import ocr_lines_from_result
@@ -189,7 +190,7 @@ def gradient(w=400, h=300):
 def solid_replace(color=(255, 0, 0)):
     def engine(image, mask, prompt, negative, seeds):
         engine.prompts.append(prompt)
-        return [(Image.new("RGB", image.size, color), False) for _ in seeds]
+        return [(gen_image(image.size, color), False) for _ in seeds]
     engine.prompts = []
     return engine
 
@@ -236,7 +237,8 @@ def test_document_replace_uses_whole_box():
     res = run_with_qa(img, [doc], {1: "replace"}, 1.0, CFG, Engines(erase=gray_erase, replace=solid_replace()))
     out = res.image
     assert res.records[0]["steps"][0]["mask"] == "bbox"
-    assert tuple(out[200, 150]) == (255, 0, 0)               # 줄이 없는 아래쪽까지 새로 그림
+    # 줄이 없는 아래쪽까지 새로 그림 (가짜 생성 그림의 ±8 무늬 → 빨강과 8 이내)
+    assert np.abs(out[200, 150].astype(int) - (255, 0, 0)).max() <= 8
     res2 = run_with_qa(img, [doc], {1: "erase"}, 1.0, CFG, Engines(erase=gray_erase))
     assert res2.records[0]["steps"][0]["mask"] == "lines"
     assert tuple(res2.image[200, 150]) == tuple(img[200, 150])   # 지우기는 민감한 줄만

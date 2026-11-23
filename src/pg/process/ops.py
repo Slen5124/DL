@@ -102,8 +102,23 @@ def erase_patch(img: np.ndarray, m: np.ndarray, engine: EraseEngine, cfg: dict[s
 class Candidate:
     seed: int
     patch: Patch
-    black: bool                         # 안전 필터에 걸렸거나 거의 검은 이미지 → 탈락
+    black: bool                         # 안전 필터에 걸렸거나 단색(검은) 이미지 → 탈락
     preview: Optional[np.ndarray] = None  # 후보 crop (저장용)
+    flat: bool = False                  # 단색 후보(생성 실패): 가짜 글자 검사 전에 탈락
+
+
+def flat_candidate(back: np.ndarray, mc: np.ndarray, cfg: dict[str, Any], generated: Optional[np.ndarray] = None) -> bool:
+    """생성 실패로 보이는 단색 후보. process.replace.flat:
+    마스크 안 평균 밝기 < dark_mean 이고 표준편차 < dark_std (검은 그림, back = 원래 crop 크기로 되돌린 후보),
+    또는 생성 그림 전체(generated, 생성 크기 그대로) 표준편차 < any_std (한 가지 색으로 칠해진 그림)."""
+    f = (_pc(cfg, "replace").get("flat", {}) or {})
+    a = back.astype(np.float32)
+    g = (generated if generated is not None else back).astype(np.float32)
+    inside = a[mc] if mc.shape == a.shape[:2] and mc.any() else a.reshape(-1, a.shape[-1])
+    gray_in = inside.mean(axis=-1)
+    if float(gray_in.mean()) < float(f.get("dark_mean", 12)) and float(gray_in.std()) < float(f.get("dark_std", 6)):
+        return True
+    return float(g.mean(axis=-1).std()) < float(f.get("any_std", 0.0))
 
 
 def make_replace_engine(cfg: dict[str, Any]) -> ReplaceEngine:
@@ -115,7 +130,8 @@ def make_replace_engine(cfg: dict[str, Any]) -> ReplaceEngine:
         lora = None                     # 5단계 전: 자리만 있음
     return lambda image, mask, prompt, negative, seeds: sd_inpaint(
         r.get("model"), image, mask, prompt, negative, seeds, int(r.get("steps", 30)),
-        float(r.get("guidance", 7.5)), lora, float(r.get("lora_scale", 1.0)))
+        float(r.get("guidance", 7.5)), lora, float(r.get("lora_scale", 1.0)),
+        safety_checker=bool(r.get("safety_checker", False)))
 
 
 def batch_seeds(cfg: dict[str, Any], batch: int) -> list[int]:
@@ -158,8 +174,9 @@ def replace_candidates(img: np.ndarray, m: np.ndarray, cls: str, engine: Replace
     cands = []
     for s, (im, flagged) in zip(seeds, engine(pil, mpil, prompt, negative, list(seeds))):
         back = np.asarray(im.convert("RGB").resize((cw, ch), Image.LANCZOS), dtype=np.uint8)
-        black = bool(flagged) or float(back.mean()) < 3.0
-        cands.append(Candidate(int(s), Patch(cb, back, alpha), black, preview=back))
+        flat = flat_candidate(back, mc, cfg, np.asarray(im.convert("RGB")))
+        black = bool(flagged) or flat
+        cands.append(Candidate(int(s), Patch(cb, back, alpha), black, preview=back, flat=flat))
     return cands, [cw, ch]
 
 
