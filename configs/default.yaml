@@ -66,6 +66,9 @@ assume_name_for: [id_badge, parcel_mail, ticket, medicine]
 document_classes: [receipt, parcel_mail, delivery_sticker, screen, ticket, medicine, id_badge]
 # 민감한 줄로 처리하는 클래스 (문서류 + 결제 카드)
 line_classes: [receipt, parcel_mail, delivery_sticker, screen, ticket, medicine, id_badge, payment_card]
+# 판 클래스: 글자 모양이 정해진 판(주소판·동호수판·번호판). CLIP이 동의하고 확정 정보가 하나도 안 나왔으면
+# 읽힌 글자 수와 상관없이 추정 위험 (예: 번호판을 "4=4068-"처럼 엉터리로 읽어 패턴이 안 맞는 경우)
+plate_classes: [address_sign, apt_unit, license_plate]
 
 # 후보 등급 (risk_tier)
 #   confirmed(확정): 글자·QR·얼굴에서 점수에 들어가는 정보가 나옴 → 기본 처리 선택
@@ -113,6 +116,9 @@ phone_as_location_for: [shop_sign, transit_sign, address_sign, apt_unit]
 # 지역번호(02, 031~064)는 어떤 클래스에서 나와도 업체 번호 → 위치 단서.
 # 대표번호(15xx·16xx·18xx-xxxx)는 전국 공통 번호라 위치 단서도 아님 → 정보 항목을 만들지 않음.
 phone_identity_for: [parcel_mail, delivery_sticker, id_badge, ticket, medicine, screen]
+# 지역번호 없는 가게 번호 ("T.954-8207", "TEL 954-8207", "☎ 954-8207", "전화 954-8207"): 라벨 바로 뒤일 때만 패턴
+# (라벨 없는 숫자는 날짜·가격과 헷갈려 인식 안 함). 이 클래스(간판류·스티커류)에서만 위치 단서 "phone:번호"
+phone_local_for: [shop_sign, transit_sign, address_sign, apt_unit, delivery_sticker]
 
 # 얼굴: 사진 안 얼굴이 여러 개여도 신원 축에서는 하나로 묶음
 #   p = min(max_p, info_weights.face.identity + step × (얼굴 수 − 1))  → 1개 15점, 3개 25점, 10개 30점

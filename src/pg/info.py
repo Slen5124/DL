@@ -83,11 +83,18 @@ def pattern_opts(cfg: dict[str, Any]) -> dict[str, Any]:
             "booking_stopwords": p.get("booking_stopwords"), "ko_name_stopwords": p.get("ko_name_stopwords")}
 
 
-def clip_says_other_class(e: Element) -> bool:
-    """CLIP이 G-DINO와 다른 클래스라고 본 경우 (clip_agree=False, clip_label이 'other'가 아님).
-    애매한 기타(clip_label='other')는 여기 해당하지 않음 → (b) 안내 문구 규칙만 적용해 확인 단계와 점수가 같게 판단.
-    clip_agree가 True·None이면 해당하지 않음 (예전처럼)."""
-    return e.clip_agree is False and e.clip_label != "other"
+def clip_says_other_class(e: Element, cfg: dict[str, Any] | None = None) -> bool:
+    """CLIP이 G-DINO와 다른 클래스라고 본 경우: clip_agree=False이고, clip_label이 'other'가 아니며
+    요소 클래스와 다르고 같은 그룹(clip.reclass_groups)도 아님.
+    clip_label이 클래스와 같거나 같은 그룹이면 확률이 낮아 clip_agree=False여도 '반대'로 보지 않는다
+    (예: text_scan 간판 후보 — CLIP 1등이 shop_sign인데 확률이 기준 미만). clip_agree 값은 그대로 둔다.
+    애매한 기타(clip_label='other')는 해당하지 않음 → (b) 안내 문구 규칙만. clip_agree가 True·None이면 해당하지 않음."""
+    if e.clip_agree is not False or e.clip_label == "other":
+        return False
+    if e.clip_label == e.cls:
+        return False
+    groups = (((cfg or {}).get("clip", {}) or {}).get("reclass_groups", {}) or {}).values()
+    return not any(e.cls in g and e.clip_label in g for g in groups)
 
 
 # (b) 짧은 이름 규칙을 쓰는 간판류
@@ -230,6 +237,9 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
                     out.append(item)
             elif p.type == "business_no":
                 out.append(("neighborhood_clue", "bizno:" + p.value, text_conf))
+            elif p.type == "phone_local":            # 라벨 뒤 지역번호 없는 가게 번호: 간판류·스티커류만
+                if e.cls in (cfg.get("phone_local_for", []) or []):
+                    out.append(("neighborhood_clue", "phone:" + p.value, text_conf))
             elif p.type in PATTERN_TO_INFO and p.type != "boarding_pass":
                 out.append((PATTERN_TO_INFO[p.type], p.value, text_conf))
 
@@ -246,7 +256,7 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
         # 자유 글자는 CLIP이 다른 클래스라고 보지 않았고(clip_says_other_class 아님) 장소 이름처럼 생겼을 때만.
         # 영수증은 머리글을 건너뛴 가게 이름 한 단어, 나머지는 글자 전체가 장소 이름 같아야 함.
         # 영어만 있는 글자·안내문·문장은 패턴으로 확인될 때만 인정.
-        if not clip_says_other_class(e):
+        if not clip_says_other_class(e, cfg):
             if e.cls == "receipt":
                 clue = receipt_store_name(e.ocr_text, cfg)
             else:
@@ -368,8 +378,10 @@ def risk_tier(e: Element, cfg: dict[str, Any], image_size: Optional[tuple[int, i
         return "inferred" if (not e.qr_data and big_enough(e, cfg)) else "weak"
     if any(not v.startswith(CLASS_ONLY_PREFIXES) for _, v, _ in scored):
         return "confirmed"                           # 글자·QR에서 정보가 읽힘
-    if inferred_eligible(e, cfg, image_size) and (not is_read(e, cfg) or (base and not scored)):
-        return "inferred"                            # 못 읽음, 또는 읽은 정보가 모두 확신도 미달
+    plate = e.cls in (cfg.get("plate_classes", []) or [])
+    if inferred_eligible(e, cfg, image_size) and (not is_read(e, cfg) or (base and not scored) or plate):
+        # 못 읽음, 또는 읽은 정보가 모두 확신도 미달, 또는 판 클래스인데 확정 정보 없음(엉터리로 읽힘)
+        return "inferred"
     if scored:
         return "confirmed"                           # 클래스만으로 생긴 정보 (CLIP을 안 돌린 예전 결과 등)
     return "weak"

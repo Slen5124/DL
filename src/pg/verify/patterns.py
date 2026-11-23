@@ -37,6 +37,10 @@ _PHONE_FULL = re.compile(r"(?<!\d)(01[016789]|0[2-6]\d?)[-.\s]?(\d{3,4})[-.\s]?(
 _PHONE_MASKED = re.compile(r"(?<!\d)(?:01[016789][-.\s]?)?[*xX]{3,4}[-.\s]?(\d{4})(?!\d)")
 # 대표번호 15xx·16xx·18xx-xxxx (업체 번호)
 _PHONE_REP = re.compile(r"(?<![\d-])(1[568]\d{2})[-.\s]?(\d{4})(?!\d)")
+# 지역번호 없는 가게 번호: "T." "TEL" "Tel" "☎" "전화(번호)" 바로 뒤의 3~4자리-4자리만 (라벨 없는 숫자는 날짜·가격과
+# 헷갈려 인식 안 함). 뒤에 숫자가 더 이어지면(010-1234-5678 같은 전체 번호) 제외
+_PHONE_LOCAL = re.compile(r"(?:\bT\.|\bTEL\b\.?|\bTel\b\.?|\btel\b\.?|☎|전화(?:번호)?)\s*[:.]?\s*"
+                          r"(?<!\d)(\d{3,4})[-.\s](\d{4})(?![-.\s]?\d)")
 _MOBILE_PREFIX = re.compile(r"^01[016789]")
 _LANDLINE_PREFIX = re.compile(r"^(02|0[3-6][1-5])")
 
@@ -56,6 +60,12 @@ def find_phone(text: str) -> list[PatternHit]:
         hits.append(PatternHit("phone_partial", "tail:" + m.group(1), m.group(0)))
     for m in _PHONE_REP.finditer(text):
         hits.append(PatternHit("phone_rep", _only_digits(m.group(0)), m.group(0)))
+    full = {h.raw for h in hits}
+    for m in _PHONE_LOCAL.finditer(text):
+        d = m.group(1) + m.group(2)
+        if d.startswith("0") or any(d in _only_digits(r) for r in full):
+            continue                                  # 0으로 시작(지역번호·휴대폰 앞부분)이거나 이미 전체 번호로 잡힘
+        hits.append(PatternHit("phone_local", d, m.group(0)))
     return hits
 
 

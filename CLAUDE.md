@@ -76,10 +76,13 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
   - 후보 등급(risk_tier): confirmed(읽어서 정보) → 기본 처리 / inferred(CLIP 동의 + 못 읽음, 짧은 변 16px 이상,
     탐지 0.40 이상, 가장자리 2% 밖, 사진 면적 0.1% 이상, 문서류는 이름·동네 단서만
     config inferred_info로 점수, "확인 필요") → 기본 처리 / weak(나머지, 읽었는데 정보 없음 포함) → keep.
+    판 클래스(plate_classes: 주소판·동호수판·번호판)는 CLIP 동의 + 확정 정보 없음이면 읽힌 글자와 상관없이 inferred.
     text_scan 후보는 inferred 불가. 해독 안 된 QR은 inferred(점수 없음). analysis.json choices에 등급·기본·허용 처리
   - OCR: 못 읽은 줄도 text_lines에 보존(dt_polys), 긴 문서는 조각, 글자 2개 미만이면 확대 → 좌우 뒤집기(ocr_mirrored)
   - 문서류·결제 카드는 민감한 줄(TextLine.sensitive)만 지움. 새 패턴 card_masked(신원 0.35), business_no(위치 단서)
   - 영어 건물·상호 이름(간판·주소판 + CLIP 동의)은 weak_clue(위치 0.175)
+  - CLIP '다른 클래스' = clip_agree False + clip_label이 other 아님 + 클래스·같은 그룹과 다름 (확률만 낮은 같은 클래스는 아님)
+  - 지역번호 없는 가게 번호: T./TEL/☎/전화 바로 뒤 3~4-4자리만 phone_local → 간판·스티커류(phone_local_for)에서 위치 단서
   - 오탐 대책: 애매한 CLIP '기타'는 OCR 뒤 정보 0개면 제외, 신원 클래스는 clip_agree=False면 클래스만으로 정보 안 생김,
     영어만 있는 자유 글자는 동네 단서 아님, 포함 관계 중복 제거(contain_keep_pairs 예외). 결과 확인: scripts/summarize.py
   - window_view는 창문 영역을 몰라 기본 keep(점수에만 반영)
