@@ -9,7 +9,7 @@ name_combo가 있으면 신원 축에서 이름·전화·소속을 따로 세지
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from pg.info import build_info_items, risk_tier
 from pg.schema import AXES, Analysis, AxisScore, Element, InfoItem
@@ -81,8 +81,13 @@ def scores_excluding(elements: list[Element], cfg: dict[str, Any], exclude_ids: 
     return {ax: round(v, 1) for ax, v in _scores(items, cfg).items()}
 
 
-def analyze(elements: list[Element], cfg: dict[str, Any], image_id: str = "", scale: float = 1.0) -> Analysis:
-    """scale: 작업 사본 / 원본 비율 (얼굴 SD 교체 크기 기준). 모르면 1.0."""
+def analyze(elements: list[Element], cfg: dict[str, Any], image_id: str = "", scale: float = 1.0,
+            image_size: Optional[tuple[int, int]] = None) -> Analysis:
+    """scale: 작업 사본 / 원본 비율 (얼굴 SD 교체 크기 기준). 모르면 1.0.
+    image_size: 작업 사본 [가로, 세로] (추정 위험의 가장자리·면적 조건). 모르면 그 조건은 건너뜀.
+    등급(risk_tier)을 먼저 계산해 요소에 저장하고, 점수·기여도·rescore는 저장된 등급을 쓴다."""
+    for e in elements:
+        e.risk_tier = risk_tier(e, cfg, image_size)
     items, review = build_info_items(elements, cfg)
     base = _scores(items, cfg)
 
@@ -114,7 +119,6 @@ def analyze(elements: list[Element], cfg: dict[str, Any], image_id: str = "", sc
         m = max(e.contribution.values())
         e.level = "red" if m >= lv["red_at"] else "orange" if m >= lv["orange_at"] else "yellow" if m > 0 else "none"
         e.needs_review = e.id in review
-        e.risk_tier = risk_tier(e, cfg)
         e.action = default_action(e, cfg, scale)
 
     return Analysis(image_id=image_id, elements=elements, info_items=items, scores=scores, review=review)

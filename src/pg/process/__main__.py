@@ -100,19 +100,14 @@ NEW_COLOR = (0, 180, 230)          # 새로 발견: 하늘색 점선
 
 def draw_compare(before: np.ndarray, after: np.ndarray, scores_before: dict, scores_after: Optional[dict],
                  cfg: dict[str, Any], out_path: Path, scores_known: Optional[dict] = None,
-                 new_found: Optional[list[dict]] = None, tiers: Optional[dict[str, int]] = None) -> None:
-    """처리 전·후 나란히. 처리 후 쪽에 새로 발견 요소(하늘색 점선), 제목에 새로 발견 제외 점수와 등급별 개수."""
+                 new_found: Optional[list[dict]] = None, tiers: Optional[dict[str, int]] = None,
+                 records: Optional[list[dict]] = None, names: Optional[dict[int, str]] = None) -> None:
+    """위: 처리 전 | 처리 후(바뀐 곳 테두리·번호, 새로 발견은 하늘색 점선) / 아래: 바뀐 곳 확대(전|후) 줄.
+    제목에 점수, 등급별 개수, 새로 발견 제외 점수. names: 직접 고른 영역 이름 (id → '직접 1')."""
+    from pg.process.compare import changed_regions, compare_sheet
     width = int(((cfg.get("process", {}) or {}).get("output", {}) or {}).get("compare_width", 1600))
-    half = width // 2
-    b, a = Image.fromarray(before), Image.fromarray(after)
-    h = max(1, round(b.height * half / b.width))
-    b, a = b.resize((half, h), Image.LANCZOS), a.resize((half, h), Image.LANCZOS)
     font, korean = _font(cfg, max(16, width // 60))
-    head = max(40, width // 30)
-    canvas = Image.new("RGB", (half * 2, h + head), (255, 255, 255))
-    canvas.paste(b, (0, head))
-    canvas.paste(a, (half, head))
-    d = ImageDraw.Draw(canvas)
+    fpath = getattr(font, "path", None) if korean else None
 
     def label(title_ko, title_en, s):
         if not s:
@@ -121,23 +116,26 @@ def draw_compare(before: np.ndarray, after: np.ndarray, scores_before: dict, sco
         return (f"{title_ko}  위치 {loc:.1f} / 신원 {ide:.1f}" if korean
                 else f"{title_en}  location {loc:.1f} / identity {ide:.1f}")
 
-    new_found = new_found or []
-    f = half / max(1, before.shape[1])
-    for n in new_found:
-        x1, y1, x2, y2 = n["bbox"]
-        _dashed(d, [half + x1 * f, head + y1 * f, half + x2 * f, head + y2 * f], NEW_COLOR, max(2, width // 400))
     title_b = label("처리 전", "BEFORE", scores_before)
     if tiers:
         title_b += (f"  (확정 {tiers.get('confirmed', 0)} 추정 {tiers.get('inferred', 0)} 약함 {tiers.get('weak', 0)})"
                     if korean else f"  (conf {tiers.get('confirmed', 0)} inf {tiers.get('inferred', 0)} weak {tiers.get('weak', 0)})")
+    new_found = new_found or []
     title_a = label("처리 후", "AFTER", scores_after)
     if scores_after and new_found and scores_known:
         title_a += (f"  새로 발견 {len(new_found)} 제외 {scores_known.get('location', 0):.1f} / {scores_known.get('identity', 0):.1f}"
                     if korean else f"  new {len(new_found)}, w/o new {scores_known.get('location', 0):.1f} / "
                                    f"{scores_known.get('identity', 0):.1f}")
-    d.text((10, head // 4), title_b, fill=(0, 0, 0), font=font)
-    d.text((half + 10, head // 4), title_a, fill=(0, 0, 0), font=font)
-    canvas.save(out_path)
+    regions = changed_regions(records or [], names)
+    sheet = compare_sheet(before, after, regions, (title_b, title_a), width, fpath, korean)
+    d = ImageDraw.Draw(sheet)
+    half = width // 2
+    f = half / max(1, before.shape[1])
+    head = max(40, width // 30)
+    for n in new_found:
+        x1, y1, x2, y2 = n["bbox"]
+        _dashed(d, [half + x1 * f, head + y1 * f, half + x2 * f, head + y2 * f], NEW_COLOR, max(2, width // 400))
+    sheet.save(out_path)
 
 
 # ---------------- 사진 하나 ----------------
@@ -163,7 +161,7 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
         after = ({ax: s.score for ax, s in res.after.scores.items()} if res.after is not None else None)
         tiers = tier_counts(ph.elements, cfg)
         draw_compare(ph.original, res.image, ph.scores_before, after, cfg, out_dir / "compare.png",
-                     scores_known=res.after_known, new_found=res.new_found, tiers=tiers)
+                     scores_known=res.after_known, new_found=res.new_found, tiers=tiers, records=res.records)
 
         counts: dict[str, int] = {}
         for r in res.records:

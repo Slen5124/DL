@@ -74,6 +74,7 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
     좌표·마스크는 작업 사본 기준(analysis.json의 image.scale)
   - 역할: 탐지+CLIP = 바꿀 곳 제안 / 글자 읽기 = 점수와 이유 / 사용자 = 최종 결정(4단계) / 처리 = 새로 생성(블러는 안전장치)
   - 후보 등급(risk_tier): confirmed(읽어서 정보) → 기본 처리 / inferred(CLIP 동의 + 못 읽음, 짧은 변 16px 이상,
+    탐지 0.40 이상, 가장자리 2% 밖, 사진 면적 0.1% 이상, 문서류는 이름·동네 단서만
     config inferred_info로 점수, "확인 필요") → 기본 처리 / weak(나머지, 읽었는데 정보 없음 포함) → keep.
     text_scan 후보는 inferred 불가. 해독 안 된 QR은 inferred(점수 없음). analysis.json choices에 등급·기본·허용 처리
   - OCR: 못 읽은 줄도 text_lines에 보존(dt_polys), 긴 문서는 조각, 글자 2개 미만이면 확대 → 좌우 뒤집기(ocr_mirrored)
@@ -97,6 +98,16 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
   - 세션: outputs/ui_sessions/<시각>/ (photo/ 2단계 결과, actions.json, round1/ safe.jpg·compare.png …).
     gradio 임시 파일은 outputs/ui_sessions/_gradio_tmp (GRADIO_TEMP_DIR, 시작 때 남은 파일 목록만 알림)
   - 원문(OCR 글자·정보 값)은 '원문 보기' 체크 때만. 새로 발견 요소는 처리된 사진 기준으로 다음 처리 단위
+  - 사진(gr.HTML + JS): 상자 클릭 = 유지 ↔ 처리, 끌어서 사각형 = 직접 고른 영역(class manual_region, source manual,
+    새로 생성·지우기·블러, 영어 프리셋/자유 입력, 한글이면 경고 후 기본). JS가 안 되면 '두 번 클릭으로 그리기'
+  - 처리 선택은 Radio(버튼형), 결과는 ImageSlider(바뀐 곳 테두리·번호) + 바뀐 곳 확대 갤러리. compare.png도 같은 방식
+    좌표: 처리 기록 box = 조각이 실제로 바꾼 범위(원본 좌표, mask_box는 마스크 상자). 확대는 전·후를 같은 원본 상자로,
+    슬라이더·compare.png는 process.compare.display_pair로 사진과 box를 같은 배율. 갤러리는 object_fit=contain 필수
+  - PC 확인: python scripts/ui_fake_demo.py (모델 없이 가짜 분석·처리, 127.0.0.1:7861)
+  - 정답 표시 모드(평가용, 모델 없음): `python -m pg.app --label <사진 폴더> --labeler <이름>`, 로직 src/pg/label.py.
+    정답 <사진 폴더>/../labels/<이름>.json {image, size, boxes[{box 0~1 비율, axis location|identity|both}], none, labeler},
+    EXIF 회전 반영 좌표, 넘길 때·고칠 때마다 자동 저장, 글자 메모 칸 없음, 정답 폴더는 프로젝트 안만, labels/ git 제외
+  - gradio State 변경 감지는 해시 기준 → Session·LabelSession은 내용 기준 __hash__ (제자리 수정도 카드 다시 그림)
   - 접속: 파드 앱 → 게이트웨이 kubectl port-forward 17860:7860 → PC ssh -L 7860:127.0.0.1:17860 (docs/server.md 7절)
 - 이후: 5단계 LoRA, 6단계 증류, 7단계 평가
 
@@ -111,5 +122,8 @@ python -m pg.process --analysis outputs/smoke_XXXX   # 3단계 처리 (safe.jpg,
 bash scripts/smoke_pod_process.sh outputs/smoke_XXXX  # 파드 3단계 빠른 확인
 python scripts/make_story.py --analysis <2단계 사진 폴더> --process <3단계 사진 폴더> --out outputs/story/x.png  # 발표용 6패널
 python -m pg.app                                      # 4단계 화면 (127.0.0.1:7860, --no-preload)
+python scripts/ui_fake_demo.py                        # 4단계 화면을 모델 없이 PC에서 확인 (127.0.0.1:7861)
+python -m pg.app --label raw/eval --labeler 이름     # 정답 표시 모드 (정답은 raw/labels/)
+python scripts/ui_fake_demo.py --label                # 정답 표시 모드를 합성 사진으로 확인
 python scripts/prep_gallery.py --raw raw --clean clean --meta meta
 ```

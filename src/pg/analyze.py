@@ -172,12 +172,11 @@ def process_one(src: Path, photo_dir: Path, stages: list[Stage], cfg: dict[str, 
     summary["timings"].update(run.timings)
     summary["errors"] += run.errors
 
-    t1 = time.perf_counter()
-    a = analyze(run.elements, cfg, image_id=photo_dir.name, scale=prep.scale)
-    summary["timings"]["score"] = round(time.perf_counter() - t1, 3)
-
     with Image.open(prep.work_path) as im:
         work_size = list(im.size)
+    t1 = time.perf_counter()
+    a = analyze(run.elements, cfg, image_id=photo_dir.name, scale=prep.scale, image_size=tuple(work_size))
+    summary["timings"]["score"] = round(time.perf_counter() - t1, 3)
     d = a.to_dict()
     d["image"] = {
         "source": str(src),

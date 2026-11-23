@@ -16,7 +16,7 @@ GDINO_CLASSES = [
     "parcel_mail", "delivery_sticker", "receipt", "id_badge", "id_document",
     "payment_card", "ticket", "screen", "medicine",
 ]
-MODULE_CLASSES = ["qr_code", "face", "window_view"]
+MODULE_CLASSES = ["qr_code", "face", "window_view", "manual_region"]   # manual_region: 4단계에서 직접 그린 영역
 ALL_CLASSES = GDINO_CLASSES + MODULE_CLASSES
 
 SOURCES = ["grounding_dino", "qr", "face", "scene", "text_scan", "manual"]   # text_scan: 글자 위치 찾기로 찾은 후보

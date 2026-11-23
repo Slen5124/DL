@@ -29,6 +29,7 @@ classes:
   qr_code:          {det_threshold: 0.0, text_risk: false}
   face:             {det_threshold: 0.60, text_risk: false}
   window_view:      {det_threshold: 0.25, text_risk: false}
+  manual_region:    {det_threshold: 0.0, text_risk: false}   # 4단계 화면에서 사용자가 직접 그린 영역 (source=manual)
 
 # 확신도 처리
 confidence:
@@ -77,6 +78,10 @@ inferred:
             receipt, parcel_mail, delivery_sticker, screen, ticket, medicine, id_badge, id_document, payment_card]
   min_short_side: 16       # 작업 사본 픽셀. 이보다 작은 상자는 사람 눈에도 안 읽혀 weak
   min_chars: 2             # 읽힌 글자(한글·영문·숫자)가 이보다 적으면 '못 읽음'
+  # 아래 조건에 걸리면 weak (사진 크기를 모르는 예전 결과·일부 계산에서는 가장자리·면적 조건은 건너뜀)
+  edge_margin: 0.02        # 상자가 사진 가장자리(가로·세로의 2%) 안에 닿음 = 잘린 물체 (예: 가장자리 종이컵 무늬)
+  min_det_conf: 0.40       # 탐지 확신도가 이보다 낮음 (대부분 클래스 탐지 기준 0.30 → 겨우 잡힌 것은 추정에서 제외)
+  min_area_ratio: 0.001    # 사진 면적 대비 상자 면적 (1040×780 사진에서 약 29×29px)
 # 추정 위험이 만드는 정보 항목 (값은 "inferred:{요소 id}", 확신도 계수 = 탐지 계수)
 inferred_info:
   address_sign: [exact_address]          # 도로명주소판은 사람이 읽으면 정확한 주소
@@ -84,13 +89,14 @@ inferred_info:
   license_plate: [vehicle_plate]
   shop_sign: [neighborhood_clue]
   transit_sign: [neighborhood_clue]
+  # 문서류는 약하게: 못 읽은 문서에 '정확한 주소'를 가정하지 않음 (이름 또는 동네 단서만)
   receipt: [neighborhood_clue]
-  parcel_mail: [exact_address, name]
-  delivery_sticker: [exact_address, name]
+  parcel_mail: [name]
+  delivery_sticker: [name]
   screen: []                             # 처리 제안 대상에는 남고 점수 정보는 없음
   ticket: [name]
   medicine: [name]
-  id_badge: [name]                       # 클래스의 affiliation과 합쳐 name_combo가 됨
+  id_badge: []                           # 클래스에서 나오는 소속(affiliation)만 (이름을 붙이면 name_combo 0.85가 됨)
   id_document: [critical_id]
   payment_card: [critical_id]
   qr_code: []                            # 해독 안 된 QR: 점수 없음, 처리(가짜 QR)만
@@ -195,6 +201,7 @@ actions:
     # 창밖 풍경은 지금 '사진 전체' 판정만 있고 창문 영역을 모름 → 처리하면 사진 전체가 바뀜.
     # 창문 영역 분할이 생기기 전까지는 점수에만 반영하고 기본은 그대로 둔다.
     window_view: keep
+    manual_region: replace   # 직접 고른 영역: 기본은 새로 생성
   # 추정 위험(inferred)의 기본 처리 (없으면 default). 못 읽은 문서는 전체를 빈 종이로
   default_inferred:
     parcel_mail: replace
@@ -223,6 +230,7 @@ actions:
     qr_code: [keep, fake_qr, blur]
     face: [keep, replace, blur]
     window_view: [keep, blur]      # replace는 창문 영역 분할 후에 다시 허용
+    manual_region: [replace, erase, blur]   # 유지 대신 목록에서 삭제
 
 modules:
   gdino: true
@@ -422,6 +430,7 @@ process:
       payment_card: "a blank plain plastic card, solid color, no numbers, no text"
       face: "a natural photorealistic face of a different person, same lighting"
       window_view: "soft blurry sky and trees outside a window"
+      manual_region: "natural background, no text"   # 직접 고른 영역 기본 (입력칸이 비었거나 한글일 때)
     negative: "text, letters, numbers, logo, watermark, characters, writing, signature"
     negative_extra:          # 클래스별로 negative 뒤에 덧붙임
       face: "deformed, distorted, extra eyes, cartoon"
@@ -451,3 +460,19 @@ process:
     compare_width: 1600
     save_candidates: true    # replace 후보 crop을 candidates/ 에 저장
     font: models/fonts/NanumGothic.ttf   # 있으면 compare.png를 한글로, 없으면 영문
+
+# ---------------------------------------------------------------------------
+# 4단계 화면 (python -m pg.app)
+# ---------------------------------------------------------------------------
+ui:
+  # 직접 고른 영역의 프롬프트 프리셋 (SD 1.5는 영어만 잘 알아들음 → 화면 버튼 이름은 한글, 프롬프트는 영어)
+  manual_presets:
+    빈 벽: "plain painted wall, no text"
+    빈 간판: "a blank plain signboard, flat solid color panel, no text"
+    빈 종이: "blank white paper, plain paper texture, no text"
+    테이블: "plain table surface, natural wood texture, no objects, no text"
+    하늘: "clear blue sky with soft clouds"
+    바닥: "plain floor surface, natural texture, no text"
+  manual_cover: 0.5          # 요소 상자의 이만큼이 직접 고른 영역 안이면 예상 점수에서 처리된 것으로 봄
+  display_max_side: 1400     # 화면의 그리기 판 사진 크기 (긴 변)
+  drag_min_px: 6             # 이보다 적게 움직이면 클릭(유지 ↔ 처리), 많이 움직이면 영역 그리기

@@ -90,12 +90,12 @@ def test_undecoded_qr_is_inferred_fake_qr():
 
 def test_inferred_parcel_and_badge_items():
     a = analyze([el(1, "parcel_mail", "", clip_agree=True)], CFG)
-    assert {i.type for i in a.info_items} == {"exact_address", "name"}
+    assert {i.type for i in a.info_items} == {"name"}          # 문서류는 못 읽으면 이름만 (주소 가정 안 함)
     assert a.elements[0].action == "replace"                              # 못 읽은 문서 → 빈 종이
     # CLIP 반대·애매는 예전처럼 이름 가정 금지
     assert "name" not in types(el(1, "parcel_mail", "", clip_agree=False, clip_label="other"))
     b = analyze([el(1, "id_badge", "", clip_agree=True)], CFG)
-    assert {"name", "affiliation", "name_combo"} <= {i.type for i in b.info_items}
+    assert {i.type for i in b.info_items} == {"affiliation"}   # 추정 이름 없음 → name_combo(0.85) 안 생김
 
 
 def test_id_document_and_payment_card_defaults():

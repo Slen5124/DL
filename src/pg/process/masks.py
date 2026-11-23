@@ -94,6 +94,15 @@ def feather_alpha(m: np.ndarray, px: int) -> np.ndarray:
     return np.maximum(a, m.astype(np.float32))
 
 
+def patch_extent(patch: Patch) -> Optional[Box]:
+    """조각이 실제로 바꾸는 범위 (alpha > 0, 원본 좌표). 가장자리를 부드럽게(feather) 하므로 마스크 상자보다 조금 넓다."""
+    b = mask_box(patch.alpha > 0)
+    if b is None:
+        return None
+    x0, y0 = patch.box[0], patch.box[1]
+    return b[0] + x0, b[1] + y0, b[2] + x0, b[3] + y0
+
+
 def composite(img: np.ndarray, patch: Patch) -> np.ndarray:
     """img(원본 크기) 위에 patch를 덮은 새 배열."""
     out = img.copy()

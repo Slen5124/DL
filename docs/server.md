@@ -105,3 +105,26 @@ ssh -N -L 7860:127.0.0.1:17860 djung@155.230.117.43 -p 31112
 ```
 PC 브라우저: `http://127.0.0.1:7860`. 끝낼 때는 창 3 → 2 → 1 순서로 Ctrl+C.
 세션 파일은 파드 `outputs/ui_sessions/` 아래에만 생긴다 (화면의 '세션 파일 지우기'로 지움).
+
+화면 동작만 확인할 때는 파드 없이 연구실 PC에서 (모델 없이 가짜 분석·처리):
+```powershell
+cd C:\yunhan\personal\DL\privacy-guard
+.venv\Scripts\python.exe scripts\ui_fake_demo.py          # 브라우저: http://127.0.0.1:7861
+```
+
+### 정답 표시 모드 (평가용 정답 만들기, 모델 없음)
+사진 폴더는 프로젝트 안(예: `raw/eval`)에 둔다. 정답은 `<사진 폴더>/../labels/<사진 이름>.json`
+(예: `raw/labels/`, git 제외). 사진은 복사하지 않는다. 창 2·3은 위와 같고, 창 1만 바꾼다:
+```bash
+cd /workspace/yunhan/DL && git pull && source .venv/bin/activate
+python -m pg.app --label raw/eval --labeler 이름 --port 7860
+```
+- 끌어서 사각형 → 종류(위치 / 신원 / 둘 다). 위험 없는 사진은 [이 사진은 위험 없음]
+- [이전] [다음]·목록으로 넘길 때, 그리고 고칠 때마다 자동 저장. 목록의 ✓ = 표시한 사진
+- 좌표는 EXIF 회전 반영 방향(2단계 작업 사본과 같음), 사진 크기 대비 0~1 비율
+- 정답 백업: 파드 `raw/labels` → 5절과 같은 방법으로 게이트웨이 `~/yunhan-backups/dl/` → PC
+
+PC에서 합성 사진으로 확인 (정답은 `outputs\label_demo\labels`):
+```powershell
+.venv\Scripts\python.exe scripts\ui_fake_demo.py --label    # 브라우저: http://127.0.0.1:7861
+```

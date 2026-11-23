@@ -7,6 +7,10 @@
 올린 원본 파일(메타데이터 포함)은 세션 폴더에 복사하지 않는다. gradio가 받은 업로드 파일은
 GRADIO_TEMP_DIR(outputs/ui_sessions/_gradio_tmp)에 있고, '세션 파일 지우기' 때 같이 지운다.
 
+직접 고른 영역: 사용자가 사진 위에 그린 사각형 (source="manual", class="manual_region"). 처리는 새로 생성(기본)·
+지우기·블러. 새로 생성 프롬프트는 영어 프리셋(config ui.manual_presets) 또는 영어 자유 입력, 한글이면 경고 후 기본값.
+상자의 절반(ui.manual_cover) 이상이 직접 고른 영역 안에 든 기존 요소는 예상 점수에서 처리된 것으로 본다.
+
 처리 단위(round): 처음에는 2단계 요소 전체. 처리 후 새로 발견 요소가 있으면 '처리된 사진'을 기준으로
 그 요소들만 다음 round로 이어서 고르고 처리한다 (이미 처리한 곳은 다시 생성하지 않음).
 
@@ -15,9 +19,12 @@ OCR 원문과 정보 값(주소·전화·이름·text: 단서 값)을 넣지 않
 """
 from __future__ import annotations
 
+import base64
 import copy
+import io
 import json
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass, field, replace
@@ -84,6 +91,17 @@ class Session:
     upload_path: Optional[Path] = None
     last: Optional[dict] = None                   # 마지막 처리 결과 요약 (화면용)
     notes: list[str] = field(default_factory=list)
+    manual: list[Element] = field(default_factory=list)       # 직접 고른 영역 (작업 사본 좌표)
+    manual_names: dict[int, str] = field(default_factory=dict)  # id → '직접 1'
+    prompts: dict[int, str] = field(default_factory=dict)     # 직접 고른 영역의 프롬프트 입력 (영어)
+    pending: Optional[tuple[float, float]] = None             # 두 번 클릭 그리기의 시작점 (작업 좌표)
+    work_size: tuple[int, int] = (0, 0)
+
+    def __hash__(self) -> int:
+        """gradio는 State가 바뀌었는지를 해시로 본다 (dataclass 기본은 해시 불가 → id로 비교돼 제자리 수정이
+        안 보임 → 카드가 다시 그려지지 않음). 화면 카드에 영향을 주는 내용으로 해시."""
+        return hash((id(self), self.round, self.new_found_round, tuple(sorted(self.actions.items())),
+                     tuple(m.id for m in self.manual), tuple(sorted(self.prompts.items()))))
 
 
 def new_session_dir(root: Path = SESSION_ROOT, now: Optional[datetime] = None) -> Path:
@@ -133,8 +151,144 @@ def start_session(upload: Path, stages: list, cfg: dict[str, Any], root: Path = 
                    actions={e.id: (e.action if e.action != "review" else "keep") for e in els},
                    info=_info_map(a.get("info_items", [])), scores=a.get("scores", {}), upload_path=Path(upload))
     sess.notes = [f"분석 {sum(s.get('timings', {}).values()):.1f}s", *s.get("errors", [])]
+    sess.work_size = tuple(img.get("work_size") or _size(sess.work_path))
     save_actions(sess)
     return sess
+
+
+def _size(path: Path) -> tuple[int, int]:
+    with Image.open(path) as im:
+        return im.size
+
+
+# ---------------- 직접 고른 영역 ----------------
+
+def _ui(cfg: dict[str, Any]) -> dict[str, Any]:
+    return cfg.get("ui", {}) or {}
+
+
+def _next_id(sess: Session) -> int:
+    return max([e.id for e in sess.elements] + [e.id for e in sess.manual] + [0]) + 1
+
+
+def add_manual(sess: Session, box: Sequence[float], cfg: dict[str, Any], min_px: float = 4) -> Optional[int]:
+    """작업 사본 좌표 사각형을 직접 고른 영역으로 추가. 사진 밖은 잘라내고, 너무 작으면 None."""
+    W, H = sess.work_size if sess.work_size[0] else _size(sess.work_path)
+    x1, x2 = sorted((float(box[0]), float(box[2])))
+    y1, y2 = sorted((float(box[1]), float(box[3])))
+    x1, y1, x2, y2 = max(0.0, x1), max(0.0, y1), min(float(W), x2), min(float(H), y2)
+    if x2 - x1 < min_px or y2 - y1 < min_px:
+        return None
+    mid = _next_id(sess)
+    e = Element(mid, "manual_region", "manual", [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)], 1.0,
+                risk_tier="manual")
+    e.action = ((cfg.get("actions", {}) or {}).get("default", {}) or {}).get("manual_region", "replace")
+    sess.manual.append(e)
+    k = 1 + max([int(n.split()[-1]) for n in sess.manual_names.values()] + [0])
+    sess.manual_names[mid] = f"직접 {k}"
+    sess.choices[mid] = {"tier": "manual", "default": e.action, "allowed": _allowed("manual_region", cfg),
+                         "review": False}
+    sess.actions[mid] = e.action
+    save_actions(sess)
+    return mid
+
+
+def add_manual_frac(sess: Session, x0: float, y0: float, x1: float, y1: float, cfg: dict[str, Any]) -> Optional[int]:
+    """화면 그리기 판의 비율 좌표(0~1) → 작업 사본 좌표."""
+    W, H = sess.work_size if sess.work_size[0] else _size(sess.work_path)
+    return add_manual(sess, [x0 * W, y0 * H, x1 * W, y1 * H], cfg)
+
+
+def remove_manual(sess: Session, mid: int) -> bool:
+    if mid not in sess.manual_names:
+        return False
+    sess.manual = [e for e in sess.manual if e.id != mid]
+    for d in (sess.manual_names, sess.prompts, sess.choices, sess.actions):
+        d.pop(mid, None)
+    save_actions(sess)
+    return True
+
+
+def manual_cover(sess: Session, cfg: dict[str, Any]) -> dict[int, list[int]]:
+    """요소 id → 그 요소 상자의 manual_cover(0.5) 이상을 덮는 직접 고른 영역 id 목록."""
+    th = float(_ui(cfg).get("manual_cover", 0.5))
+    out: dict[int, list[int]] = {}
+    for e in sess.elements:
+        if not e.bbox or e.cls == "window_view":
+            continue
+        area = max(1e-6, (e.bbox[2] - e.bbox[0]) * (e.bbox[3] - e.bbox[1]))
+        for m in sess.manual:
+            if sess.actions.get(m.id, "keep") == "keep":
+                continue
+            ix = max(0.0, min(e.bbox[2], m.bbox[2]) - max(e.bbox[0], m.bbox[0]))
+            iy = max(0.0, min(e.bbox[3], m.bbox[3]) - max(e.bbox[1], m.bbox[1]))
+            if ix * iy / area >= th:
+                out.setdefault(e.id, []).append(m.id)
+    return out
+
+
+def presets(cfg: dict[str, Any]) -> dict[str, str]:
+    return {str(k): str(v) for k, v in (_ui(cfg).get("manual_presets", {}) or {}).items()}
+
+
+def set_preset(sess: Session, mid: int, name: str, cfg: dict[str, Any]) -> str:
+    """프리셋 버튼 → 그 영어 프롬프트를 입력칸 값으로. 돌려준 문자열을 화면 입력칸에 넣는다."""
+    text = presets(cfg).get(name, "")
+    if mid in sess.manual_names and text:
+        sess.prompts[mid] = text
+    return sess.prompts.get(mid, "")
+
+
+def set_prompt(sess: Session, mid: int, text: str) -> None:
+    if mid in sess.manual_names:
+        sess.prompts[mid] = (text or "").strip()
+
+
+_HANGUL = re.compile(r"[ㄱ-ㅎㅏ-ㅣ가-힣]")
+
+
+def default_manual_prompt(cfg: dict[str, Any]) -> str:
+    p = ((cfg.get("process", {}) or {}).get("replace", {}) or {}).get("prompts", {}) or {}
+    return str(p.get("manual_region", p.get("default", "")))
+
+
+def prompt_for(sess: Session, mid: int, cfg: dict[str, Any]) -> tuple[str, str]:
+    """(실제로 쓸 영어 프롬프트, 경고 문구). 비었으면 기본값, 한글이 있으면 경고 + 기본값."""
+    text = sess.prompts.get(mid, "").strip()
+    if not text:
+        return default_manual_prompt(cfg), ""
+    if _HANGUL.search(text):
+        return default_manual_prompt(cfg), "한글은 SD 1.5가 잘 알아듣지 못해 기본 프롬프트를 씁니다. 영어로 입력하거나 프리셋을 고르세요."
+    return text, ""
+
+
+# ---------------- 그리기: 클릭·두 번 클릭 ----------------
+
+def click_frac(sess: Session, fx: float, fy: float, cfg: dict[str, Any], two_click: bool = False) -> str:
+    """그리기 판 클릭 (비율 좌표). 두 번 클릭 모드면 시작점/끝점, 아니면 그 자리 요소 유지 ↔ 처리."""
+    W, H = sess.work_size if sess.work_size[0] else _size(sess.work_path)
+    x, y = fx * W, fy * H
+    if two_click:
+        return two_click_point(sess, x, y, cfg)
+    eid = element_at(x, y, sess.elements)
+    if eid is None:
+        return ""
+    act = toggle(sess, eid, cfg)
+    return f"#{eid} → {ACTION_LABELS.get(act, act)}"
+
+
+def two_click_point(sess: Session, x: float, y: float, cfg: dict[str, Any]) -> str:
+    """첫 클릭 = 시작점, 두 번째 클릭 = 끝점 → 직접 고른 영역 (작업 좌표)."""
+    if sess.pending is None:
+        sess.pending = (x, y)
+        return "시작점을 찍었어요. 끝점을 누르세요."
+    (x0, y0), sess.pending = sess.pending, None
+    mid = add_manual(sess, [x0, y0, x, y], cfg)
+    return f"{sess.manual_names[mid]} 추가" if mid else "너무 작아서 추가하지 않았어요."
+
+
+def cancel_pending(sess: Session) -> None:
+    sess.pending = None
 
 
 # ---------------- 선택 ----------------
@@ -182,18 +336,27 @@ def set_action(sess: Session, eid: int, action: str) -> bool:
 
 
 def expected_scores(sess: Session, cfg: dict[str, Any]) -> dict[str, float]:
-    """지금 선택대로 처리했을 때 예상 점수 (keep이 아닌 요소는 지워진 것으로 봄)."""
+    """지금 선택대로 처리했을 때 예상 점수 (keep이 아닌 요소, 직접 고른 영역에 절반 이상 덮인 요소는 지워진 것으로 봄)."""
     from pg.score import rescore
+    covered = manual_cover(sess, cfg)
     els = copy.deepcopy(sess.elements)
     for e in els:
         e.action = sess.actions.get(e.id, "keep")
+        if e.id in covered and e.action == "keep":
+            e.action = "manual"
     return rescore(els, cfg)
 
 
 def save_actions(sess: Session) -> Path:
+    """actions.json (3단계 CLI 형식, 2단계 요소만) + manual.json (직접 고른 영역: 상자·처리·프롬프트 입력)."""
     p = sess.dir / "actions.json"
-    p.write_text(json.dumps({str(k): v for k, v in sorted(sess.actions.items())}, ensure_ascii=False, indent=2),
-                 encoding="utf-8")
+    ids = {e.id for e in sess.elements}
+    p.write_text(json.dumps({str(k): v for k, v in sorted(sess.actions.items()) if k in ids}, ensure_ascii=False,
+                            indent=2), encoding="utf-8")
+    man = [{"id": m.id, "name": sess.manual_names.get(m.id, ""), "bbox": m.bbox, "action": sess.actions.get(m.id),
+            "prompt": sess.prompts.get(m.id, "")} for m in sess.manual]
+    (sess.dir / "manual.json").write_text(json.dumps({"round": sess.round, "regions": man}, ensure_ascii=False,
+                                                     indent=2), encoding="utf-8")
     return p
 
 
@@ -227,6 +390,20 @@ def card_rows(sess: Session, cfg: dict[str, Any], show_text: bool = False) -> li
         rows.append({"id": e.id, "tier": ch["tier"], "cls": e.cls, "title": f"#{e.id} {e.cls}",
                      "review": ch["tier"] == "inferred" or ch["review"], "detail": " · ".join(parts), "raw": raw,
                      "allowed": ch["allowed"], "action": sess.actions.get(e.id, "keep"), "bbox": e.bbox})
+    return rows
+
+
+def manual_rows(sess: Session, cfg: dict[str, Any]) -> list[dict]:
+    """직접 고른 영역 카드 (이름, 처리, 프롬프트 입력·경고, 덮는 요소 번호)."""
+    covered = manual_cover(sess, cfg)
+    rows = []
+    for m in sess.manual:
+        _, warn = prompt_for(sess, m.id, cfg)
+        inside = sorted(eid for eid, ms in covered.items() if m.id in ms)
+        detail = ("이 안의 요소 " + ", ".join(f"#{i}" for i in inside) + "은 처리된 것으로 계산") if inside else ""
+        rows.append({"id": m.id, "name": sess.manual_names[m.id], "action": sess.actions.get(m.id, "replace"),
+                     "allowed": sess.choices[m.id]["allowed"], "prompt": sess.prompts.get(m.id, ""), "warning": warn,
+                     "detail": detail, "bbox": m.bbox})
     return rows
 
 
@@ -277,9 +454,11 @@ def result_lines(sess: Session, show_text: bool = False) -> list[str]:
             out.append(f"새로 발견 {len(r['new_found'])}개를 빼면 위치 {k['location']:.1f} / 신원 {k['identity']:.1f}")
     else:
         out.append(f"처리 전 위치 {b['location']:.1f} / 신원 {b['identity']:.1f} → 재분석 생략(빠른 처리)")
+    names = r.get("names", {})
     for rec in r.get("records", []):
         tail = f" (요청 {ACTION_LABELS.get(rec['requested'], rec['requested'])})" if rec["applied"] != rec["action"] else ""
-        out.append(f"#{rec['id']} {rec['class']}: {ACTION_LABELS.get(rec['applied'], rec['applied'])}{tail}"
+        who = names.get(rec["id"]) or f"#{rec['id']} {rec['class']}"
+        out.append(f"{who}: {ACTION_LABELS.get(rec['applied'], rec['applied'])}{tail}"
                    f"{' · 잔여' if rec.get('residual') else ''}")
     for n in r.get("new_found", []):
         kinds = ", ".join(INFO_LABELS.get(t, t) for t in n.get("info", [])) or "정보 종류 없음"
@@ -309,17 +488,28 @@ def overlay(sess: Session) -> Image.Image:
     lw = max(2, W // 400)
     tint = Image.new("RGBA", img.size, (0, 0, 0, 0))
     td = ImageDraw.Draw(tint)
-    for e in sess.elements:
+    for e in sess.elements + sess.manual:
         if e.bbox and e.cls != "window_view" and sess.actions.get(e.id, "keep") != "keep":
             td.rectangle(e.bbox, fill=(40, 120, 255, 60))
     img = Image.alpha_composite(img.convert("RGBA"), tint).convert("RGB")
     d = ImageDraw.Draw(img)
+    from PIL import ImageFont
     try:
-        from PIL import ImageFont
         font = ImageFont.load_default(size=max(14, W // 70))
     except TypeError:
-        from PIL import ImageFont
         font = ImageFont.load_default()
+    for m in sess.manual:                                       # 직접 고른 영역: 파란 점선
+        _dashed(d, m.bbox, (30, 90, 230), lw, dash=12, gap=6)
+        label = f"{sess.manual_names[m.id].replace('직접', 'M')} {sess.actions.get(m.id, '')}"
+        l, t, r, b = d.textbbox((0, 0), label, font=font)
+        d.rectangle([m.bbox[0], m.bbox[1], m.bbox[0] + r - l + 6, m.bbox[1] + b - t + 4], fill=(30, 90, 230))
+        d.text((m.bbox[0] + 3, m.bbox[1] + 2 - t), label, fill=(255, 255, 255), font=font)
+    if sess.pending is not None:                                # 두 번 클릭 그리기 시작점
+        px, py = sess.pending
+        rr = max(6, W // 150)
+        d.ellipse([px - rr, py - rr, px + rr, py + rr], outline=(30, 90, 230), width=lw)
+        d.line([px - 2 * rr, py, px + 2 * rr, py], fill=(30, 90, 230), width=lw)
+        d.line([px, py - 2 * rr, px, py + 2 * rr], fill=(30, 90, 230), width=lw)
     for e in sess.elements:
         if not e.bbox or e.cls == "window_view":
             continue
@@ -336,6 +526,31 @@ def overlay(sess: Session) -> Image.Image:
         d.rectangle([x, y, x + r - l + 6, y + b - t + 4], fill=color)
         d.text((x + 3, y + 2 - t), label, fill=(255, 255, 255), font=font)
     return img
+
+
+def display_image(sess: Session, cfg: dict[str, Any]) -> Image.Image:
+    """화면용 overlay (긴 변 ui.display_max_side로 줄임). 좌표는 비율로 주고받으므로 크기는 상관없음."""
+    img = overlay(sess)
+    m = int(_ui(cfg).get("display_max_side", 1400))
+    if max(img.size) > m:
+        img.thumbnail((m, m), Image.LANCZOS)
+    return img
+
+
+def canvas_html(sess: Optional[Session], cfg: dict[str, Any]) -> str:
+    """그리기 판 HTML: overlay 사진을 data URI로 (gradio 임시 폴더에 파일을 만들지 않음). 글자 원문은 넣지 않음."""
+    if sess is None:
+        return '<div class="pg-empty">사진을 올리고 분석을 누르세요.</div>'
+    return photo_html(display_image(sess, cfg))
+
+
+def photo_html(img: Image.Image) -> str:
+    """그리기 판 HTML (일반 모드·정답 표시 모드 공용). 사진은 data URI로만 (파일을 만들지 않음)."""
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    return (f'<div class="pg-wrap"><img class="pg-photo" src="{uri}" draggable="false" alt="photo"/>'
+            f'<div class="pg-drag"></div></div>')
 
 
 def thumb(sess: Session, bbox: Optional[Sequence[float]], size: int = 160) -> Optional[Image.Image]:
@@ -366,26 +581,54 @@ def run_process(sess: Session, cfg: dict[str, Any], engines, fast: bool = False,
     with Image.open(sess.base_path) as im:
         original = np.asarray(im.convert("RGB"))
     prog(0.1, "처리 중 (생성·지우기·품질 검사·재분석)")
-    actions, notes = resolve_actions(sess.elements, sess.actions, cfg)
-    res = run_with_qa(original, sess.elements, actions, sess.scale, cfg, engines, notes,
-                      cand_dir=None, workdir=out / "reeval", requested=dict(sess.actions))
+    targets = sess.elements + sess.manual
+    actions, notes = resolve_actions(targets, sess.actions, cfg)
+    prompts = {m.id: prompt_for(sess, m.id, cfg)[0] for m in sess.manual if actions.get(m.id) == "replace"}
+    res = run_with_qa(original, targets, actions, sess.scale, cfg, engines, notes,
+                      cand_dir=None, workdir=out / "reeval", requested=dict(sess.actions), prompts=prompts)
     prog(0.85, "결과 저장")
     q = int(((cfg.get("process", {}) or {}).get("output", {}) or {}).get("jpeg_quality", 95))
     safe = out / "safe.jpg"
     Image.fromarray(res.image).save(safe, quality=q)
     before = {ax: float(v.get("score", 0.0)) for ax, v in sess.scores.items()}
     after = {ax: s.score for ax, s in res.after.scores.items()} if res.after is not None else None
+    names = dict(sess.manual_names)
     draw_compare(original, res.image, before, after, cfg, out / "compare.png", scores_known=res.after_known,
-                 new_found=res.new_found, tiers=tier_counts(sess.elements, cfg))
+                 new_found=res.new_found, tiers=tier_counts(sess.elements, cfg), records=res.records, names=names)
+    slider, zooms = change_views(original, res.image, res.records, names, out,
+                                 int(_ui(cfg).get("display_max_side", 1400)))
     sess.last = {"round": sess.round, "safe": safe, "compare": out / "compare.png", "before": before, "after": after,
-                 "after_known": res.after_known, "new_found": res.new_found, "records": res.records}
-    (out / "report.json").write_text(json.dumps({**{k: v for k, v in sess.last.items() if k not in ("safe", "compare")},
+                 "after_known": res.after_known, "new_found": res.new_found, "records": res.records, "names": names,
+                 "slider": slider, "zooms": zooms}
+    keep = ("safe", "compare", "slider", "zooms")
+    (out / "report.json").write_text(json.dumps({**{k: v for k, v in sess.last.items() if k not in keep},
+                                                 "names": {str(k): v for k, v in names.items()},
+                                                 "prompts": {str(k): v for k, v in prompts.items()},
                                                  "actions": {str(k): v for k, v in actions.items()}},
                                                 ensure_ascii=False, indent=2), encoding="utf-8")
     if res.new_found and res.after is not None and res.after_scale:
         _next_round(sess, res, safe, cfg)
     prog(1.0, "완료")
     return sess
+
+
+def change_views(before: np.ndarray, after: np.ndarray, records: Sequence[dict], names: dict[int, str],
+                 out: Path, max_side: int = 1400) -> tuple[tuple[Path, Path], list[tuple[Path, str]]]:
+    """슬라이더용 (처리 전, 바뀐 곳 표시한 처리 후) 파일과, 바뀐 곳 확대(전|후) 그림 파일·설명 목록.
+    before·after는 같은 원본 해상도, records의 box는 원본 좌표. 슬라이더는 긴 변 max_side로 줄이고 box도 같은 배율
+    (process.compare.display_pair), 확대 그림은 원본 좌표 그대로 같은 상자로 자른다 (zoom_crops)."""
+    from pg.process.compare import caption, changed_regions, display_pair, fit_factor, zoom_pairs
+    regions = changed_regions(records, names)
+    b_path, a_path = out / "slider_before.jpg", out / "slider_after.jpg"
+    b_img, a_img, _ = display_pair(before, after, regions, fit_factor(before, max_side))
+    b_img.save(b_path, quality=90)
+    a_img.save(a_path, quality=90)
+    zooms = []
+    for k, (img, r) in enumerate(zoom_pairs(before, after, regions)):
+        zp = out / f"zoom_{k + 1:02d}.jpg"
+        img.save(zp, quality=90)
+        zooms.append((zp, caption(r, korean=True)))
+    return (b_path, a_path), zooms
 
 
 def _next_round(sess: Session, res, safe: Path, cfg: dict[str, Any]) -> None:
@@ -404,6 +647,8 @@ def _next_round(sess: Session, res, safe: Path, cfg: dict[str, Any]) -> None:
     sess.round = nxt
     sess.new_found_round = True
     sess.work_path, sess.base_path, sess.scale = work, safe, float(res.after_scale)
+    sess.work_size = (w, h)
+    sess.manual, sess.manual_names, sess.prompts, sess.pending = [], {}, {}, None   # 지난 단위의 직접 영역은 처리 끝
     sess.elements = els
     sess.choices = _choices(els, cfg)
     sess.actions = {e.id: sess.choices[e.id]["default"] for e in els}

@@ -136,7 +136,7 @@ def prompts_for(cls: str, cfg: dict[str, Any]) -> tuple[str, str]:
 
 
 def replace_candidates(img: np.ndarray, m: np.ndarray, cls: str, engine: ReplaceEngine, cfg: dict[str, Any],
-                       seeds: Sequence[int]) -> tuple[list[Candidate], list[int]]:
+                       seeds: Sequence[int], prompt: Optional[str] = None) -> tuple[list[Candidate], list[int]]:
     """마스크 주변을 정사각형으로 잘라 size×size로 생성 → 원래 크기로 되돌려 섞어 붙일 후보들, 원본 crop 크기."""
     box = mask_box(m)
     if box is None:
@@ -149,7 +149,8 @@ def replace_candidates(img: np.ndarray, m: np.ndarray, cls: str, engine: Replace
     ch, cw = mc.shape
     pil = Image.fromarray(rgb).resize((size, size), Image.BICUBIC)
     mpil = Image.fromarray(dilate(mc, 1).astype(np.uint8) * 255, "L").resize((size, size), Image.NEAREST)
-    prompt, negative = prompts_for(cls, cfg)
+    default_prompt, negative = prompts_for(cls, cfg)
+    prompt = prompt or default_prompt                  # 4단계 직접 고른 영역은 사용자가 고른 영어 프롬프트
     alpha = feather_alpha(mc, int(r.get("feather", 8)))
     cands = []
     for s, (im, flagged) in zip(seeds, engine(pil, mpil, prompt, negative, list(seeds))):

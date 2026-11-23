@@ -22,7 +22,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 from PIL import Image
 
-from pg.process.masks import Box, Patch, composite, mask_box, original_mask, scaled_element
+from pg.process.masks import Box, Patch, composite, mask_box, original_mask, patch_extent, scaled_element
 from pg.process.ops import (CornerFinder, EraseEngine, QrMaker, ReplaceEngine, batch_seeds, blur_patch,
                             erase_patch, fake_qr_patch, find_qr_corners, make_erase_engine, make_qr_image,
                             make_replace_engine, replace_candidates)
@@ -79,7 +79,9 @@ def default_reanalyzer(cfg: dict[str, Any]) -> Reanalyzer:
         if not stages:
             stages.extend(build_stages(cfg))
         sr = run_stages(prep.work_path, stages, cfg)
-        return analyze(sr.elements, cfg, "reeval", scale=prep.scale), prep.scale
+        with Image.open(prep.work_path) as im:
+            size = im.size
+        return analyze(sr.elements, cfg, "reeval", scale=prep.scale, image_size=size), prep.scale
     return run
 
 
@@ -130,6 +132,7 @@ class ElementState:
     crop_size: list[int] = field(default_factory=list)
     steps: list[dict] = field(default_factory=list)
     residual: bool = False                    # 끝까지 다시 잡힘
+    prompt: Optional[str] = None              # 교체 프롬프트 덮어쓰기 (4단계 직접 고른 영역)
 
     @property
     def ladder(self) -> list[tuple[str, float]]:
@@ -150,7 +153,12 @@ class ElementState:
         return {"id": self.e.id, "class": self.e.cls, "tier": self.e.risk_tier, "source": self.e.source,
                 "requested": self.requested, "action": self.action,
                 "applied": self.method if self.patch is not None else "none", "attempts": len(self.steps),
-                "steps": self.steps, "crop_size": self.crop_size, "residual": self.residual, "note": self.note}
+                "steps": self.steps, "crop_size": self.crop_size, "residual": self.residual, "note": self.note,
+                # 바뀐 곳 (원본 좌표) = 조각이 실제로 바꾼 범위 (마스크 상자 + 부드러운 가장자리). 비교 그림 테두리·확대용
+                "box": list(patch_extent(self.patch) or self.box) if self.box is not None and self.patch is not None
+                else None,
+                "mask_box": list(self.box) if self.box is not None and self.patch is not None else None,
+                "prompt": self.prompt}
 
 
 def _save_candidates(cand_dir: Optional[Path], st: ElementState, cands, chosen: Optional[int]) -> None:
@@ -193,7 +201,7 @@ def compute_step(st: ElementState, img: np.ndarray, scale: float, cfg: dict[str,
     elif method == "replace":
         seeds = batch_seeds(cfg, int(param))
         log["seeds"] = seeds
-        cands, st.crop_size = replace_candidates(img, m, st.e.cls, eng.replace, cfg, seeds)
+        cands, st.crop_size = replace_candidates(img, m, st.e.cls, eng.replace, cfg, seeds, prompt=st.prompt)
         from pg.process.qa import FakeTextCheck, RegionCheck
         patches = [c.patch for c in cands]
         fakes = [FakeTextCheck(False)] * len(cands)
@@ -279,8 +287,11 @@ class ProcessResult:
 def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int, str], scale: float,
                 cfg: dict[str, Any], engines: Engines, notes: Optional[dict[int, str]] = None,
                 cand_dir: Optional[Path] = None, workdir: Optional[Path] = None,
-                requested: Optional[dict[int, str]] = None) -> ProcessResult:
-    """actions: resolve_actions로 정리된 요소별 처리, requested: 사용자가 요청한 원래 값(기록용)."""
+                requested: Optional[dict[int, str]] = None,
+                prompts: Optional[dict[int, str]] = None) -> ProcessResult:
+    """actions: resolve_actions로 정리된 요소별 처리, requested: 사용자가 요청한 원래 값(기록용),
+    prompts: 요소 id → 교체 프롬프트 (없으면 config 클래스별 프롬프트)."""
+    prompts = prompts or {}
     notes, requested = notes or {}, requested or {}
     face_min = float((cfg.get("faces", {}) or {}).get("replace_min_px", 96))
     states = []
@@ -294,7 +305,7 @@ def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int
             if short < face_min:
                 act = "blur"
                 note = (note + "; " if note else "") + f"얼굴 짧은 변 {short:.0f}px < {face_min:.0f}px → 블러"
-        states.append(ElementState(e, requested.get(e.id, act), act, note))
+        states.append(ElementState(e, requested.get(e.id, act), act, note, prompt=prompts.get(e.id) or None))
     max_rounds = int(_qa(cfg).get("max_attempts", 3))
     last_scale = [scale]
 

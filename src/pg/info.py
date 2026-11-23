@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional
 
 from pg.schema import Element, InfoItem, PatternHit
 from pg.verify.patterns import find_patterns, phone_kind, qr_patterns
@@ -325,15 +325,34 @@ def big_enough(e: Element, cfg: dict[str, Any]) -> bool:
     return min(x2 - x1, y2 - y1) >= float(_icfg(cfg).get("min_short_side", 16))
 
 
-def inferred_eligible(e: Element, cfg: dict[str, Any]) -> bool:
-    """추정 위험이 될 수 있는 요소: CLIP 동의 + 대상 클래스 + 크기. text_scan 후보는 제외
-    (글자가 있어서 찾은 후보라 '읽어서 정보가 나오면 confirmed, 아니면 weak')."""
-    return (e.source != "text_scan" and e.clip_agree is True
-            and e.cls in (_icfg(cfg).get("classes", []) or []) and big_enough(e, cfg))
+def touches_edge(e: Element, image_size: tuple[int, int], margin: float) -> bool:
+    """상자가 사진 가장자리(가로·세로 × margin) 안에 닿는가 = 잘린 물체."""
+    W, H = image_size
+    x1, y1, x2, y2 = e.bbox
+    return x1 <= W * margin or y1 <= H * margin or x2 >= W * (1 - margin) or y2 >= H * (1 - margin)
 
 
-def risk_tier(e: Element, cfg: dict[str, Any]) -> str:
-    """confirmed | inferred | weak."""
+def inferred_eligible(e: Element, cfg: dict[str, Any], image_size: Optional[tuple[int, int]] = None) -> bool:
+    """추정 위험이 될 수 있는 요소: CLIP 동의 + 대상 클래스 + 크기 + 탐지 확신도 기준.
+    사진 크기(image_size, 작업 사본)를 알면 가장자리에 잘린 상자·사진 대비 너무 작은 상자도 제외.
+    text_scan 후보는 제외 (글자가 있어서 찾은 후보라 '읽어서 정보가 나오면 confirmed, 아니면 weak')."""
+    c = _icfg(cfg)
+    if not (e.source != "text_scan" and e.clip_agree is True
+            and e.cls in (c.get("classes", []) or []) and big_enough(e, cfg)):
+        return False
+    if e.det_conf < float(c.get("min_det_conf", 0.0)):
+        return False
+    if image_size and image_size[0] > 0 and image_size[1] > 0:
+        if touches_edge(e, image_size, float(c.get("edge_margin", 0.0))):
+            return False
+        x1, y1, x2, y2 = e.bbox
+        if (x2 - x1) * (y2 - y1) < float(c.get("min_area_ratio", 0.0)) * image_size[0] * image_size[1]:
+            return False
+    return True
+
+
+def risk_tier(e: Element, cfg: dict[str, Any], image_size: Optional[tuple[int, int]] = None) -> str:
+    """confirmed | inferred | weak. image_size(작업 사본 [가로, 세로])를 주면 가장자리·면적 조건도 본다."""
     if not is_detected(e, cfg):
         return "weak"
     rb = cfg["confidence"]["review_below"]
@@ -347,7 +366,7 @@ def risk_tier(e: Element, cfg: dict[str, Any]) -> str:
         return "inferred" if (not e.qr_data and big_enough(e, cfg)) else "weak"
     if any(not v.startswith(CLASS_ONLY_PREFIXES) for _, v, _ in scored):
         return "confirmed"                           # 글자·QR에서 정보가 읽힘
-    if inferred_eligible(e, cfg) and (not is_read(e, cfg) or (base and not scored)):
+    if inferred_eligible(e, cfg, image_size) and (not is_read(e, cfg) or (base and not scored)):
         return "inferred"                            # 못 읽음, 또는 읽은 정보가 모두 확신도 미달
     if scored:
         return "confirmed"                           # 클래스만으로 생긴 정보 (CLIP을 안 돌린 예전 결과 등)
@@ -387,7 +406,7 @@ def build_info_items(
             continue
         low = False
         info = element_info(e, cfg)
-        tier = risk_tier(e, cfg)
+        tier = e.risk_tier or risk_tier(e, cfg)       # score.analyze가 사진 크기로 미리 계산해 둔 등급 우선
         if tier == "inferred":
             info = info + inferred_items(e, cfg, {t for t, _, _ in info})
             review.append(e.id)                       # 추정 위험은 '확인 필요'

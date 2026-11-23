@@ -6,7 +6,7 @@
 - 자른 이미지들을 predict 한 번에 리스트로 넣는다 (모델은 한 번만 로드)
 - 다시 읽기(ocr.retry): 읽힌 글자가 retry_below_chars 미만이거나 확신도가 confidence.ocr_min 미만이면
   (1) 짧은 변을 retry_min_short_side까지 키워 한 묶음으로 → (2) 그래도 안 되면 좌우로 뒤집어(거울 속 글자) 한 묶음으로.
-  글자가 더 많이 읽힌 결과를 쓰고, 뒤집어 읽은 결과를 쓰면 ocr_mirrored=True (다각형 좌표는 되돌림)
+  글자가 더 많이 읽힌 결과를 쓴다. 뒤집어 읽은 결과는 한글 음절 2개 이상이거나 패턴이 있을 때만 인정 → ocr_mirrored=True (다각형 좌표는 되돌림)
 - text_lines: 못 읽은 줄까지 모든 줄 (작업 사본 좌표) / ocr_text: 글자 있는 줄을 위→아래, 왼→오 순으로 공백으로 이음
 - ocr_conf: 글자 있는 줄의 평균 / text_polygons: 글자 있는 줄의 다각형 / patterns: find_patterns
 - 문서류·결제 카드는 줄마다 민감한 줄 표시 (verify.lines.mark_sensitive)
@@ -227,6 +227,12 @@ def run_jobs(engine: Engine, jobs: list[tuple[Job, np.ndarray]]) -> dict[int, li
     return out
 
 
+def mirror_plausible(e: Element) -> bool:
+    """뒤집어 읽은 결과를 인정할지: 한글 음절 2개 이상이거나 개인정보 패턴이 하나라도 있을 때만.
+    글자 수가 늘었다는 것만으로는 인정하지 않음 (거울이 없는 사진에서 'ㅁl0' 같은 잡글자가 나오는 경우)."""
+    return len(re.findall(r"[가-힣]", e.ocr_text)) >= 2 or bool(e.patterns)
+
+
 def needs_retry(e: Element, cfg: dict[str, Any]) -> bool:
     o = cfg.get("ocr", {}) or {}
     return read_chars(e, cfg) < int(o.get("retry_below_chars", 2))
@@ -278,10 +284,14 @@ class OcrStage:
         t0 = time.perf_counter()
         n_up = n_flip = 0
 
-        def better(e: Element, lines: list[Line]) -> Optional[Element]:
+        def better(e: Element, lines: list[Line], flip: bool) -> Optional[Element]:
             c = copy.copy(e)
             fill_from_lines(c, lines, opts)
-            return c if read_chars(c, cfg) > read_chars(e, cfg) else None
+            if read_chars(c, cfg) <= read_chars(e, cfg):
+                return None
+            if flip and not mirror_plausible(c):       # 뒤집어 읽은 결과는 더 엄격하게
+                return None
+            return c
 
         for flip in (False, True):
             todo = [e for e in need if needs_retry(e, cfg)]
@@ -290,7 +300,7 @@ class OcrStage:
                 continue
             res = run_jobs(engine, jobs)
             for e in todo:
-                c = better(e, res.get(e.id, []))
+                c = better(e, res.get(e.id, []), flip)
                 if c is None:
                     continue
                 e.text_lines, e.text_polygons = c.text_lines, c.text_polygons
