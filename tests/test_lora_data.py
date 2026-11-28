@@ -232,3 +232,38 @@ def test_max_scenes_even_pick(cfg, tmp_path):
     c = small_cfg(cfg, tmp_path, g, max_scenes=3)
     split = prep.make_split(prep.scan_scenes(c, log=lambda m: None)[0].keys(), c)
     assert len(split["train_used"]) == 3 and split["train_used"][0] == "gist_1"
+
+
+def test_scene_paths_gist_columns(tmp_path):
+    """GIST scene.csv 세 경로 열 중 실제로 있는 파일을 찾는다."""
+    g = tmp_path / "GIST_Signboard"
+    (g / "scene_images" / "0").mkdir(parents=True)
+    Image.new("RGB", (8, 8)).save(g / "scene_images" / "0" / "gist_1.jpg")      # origin_image_path만 있음
+    Image.new("RGB", (8, 8)).save(g / "scene_images" / "2.jpg")                 # ppocr_image_path만 있음
+    (g / "scene.csv").write_text(
+        "﻿scene_id,scene_index,ppocr_image_path,image_path,origin_image_path\n"
+        "gist_1,1,scene_images/1.jpg,scene_images/0/1.jpg,scene_images/0/gist_1.jpg\n"
+        "gist_2,2,scene_images/2.jpg,scene_images/0/2.jpg,scene_images/0/gist_2.jpg\n"
+        "gist_3,3,scene_images/3.jpg,scene_images/0/3.jpg,scene_images/0/gist_3.jpg\n", encoding="utf-8")
+    p = D.scene_paths(g, g / "scene.csv")
+    assert p["gist_1"].name == "gist_1.jpg" and p["gist_2"] == g / "scene_images" / "2.jpg" and "gist_3" not in p
+
+
+def test_band_mask_vertical_text_not_wide():
+    """세로 글자(가로 40, 세로 300)의 띠는 가로로 짧은 변의 20%씩만 넓어진다."""
+    m = D.band_mask([[[200, 100], [240, 100], [240, 400], [200, 400]]], (512, 512))
+    ys, xs = np.nonzero(m)
+    assert xs.min() >= 190 and xs.max() <= 250 and ys.min() >= 90 and ys.max() <= 410
+
+
+def test_b_blurry_lama_target_dropped(cfg, tmp_path):
+    """LaMa가 구멍을 뭉개 채운(흐린) B 정답은 버린다."""
+    g = make_fake_gist(tmp_path, 12)
+    c = small_cfg(cfg, tmp_path, g, a_ratio=0.0)
+    eng = fake_engines()
+
+    def smear(rgb, mask):
+        return np.asarray(Image.fromarray(rgb).filter(ImageFilter.GaussianBlur(10)))
+    eng.erase = smear
+    s = prep.run_prep(c, eng, check=0, log=lambda m: None)
+    assert s["samples"]["B"] == 0 and s["dropped"].get("b_target_blur", 0) > 0

@@ -106,11 +106,15 @@ def scene_paths(gist_dir: Path, scene_csv: Optional[Path] = None) -> dict[str, P
                 sid = str(row.get("scene_id", "")).strip()
                 if not sid:
                     continue
-                ip = str(row.get("image_path", "") or "").strip()
-                cand = [gist_dir / ip, gist_dir.parent / ip] if ip else []
+                # GIST scene.csv: image_path(scene_images/0/2.jpg), origin_image_path(scene_images/0/gist_2.jpg),
+                # ppocr_image_path(scene_images/2.jpg) — 압축 안에 실제로 있는 것을 쓴다
+                ips = [str(row.get(k, "") or "").strip() for k in ("image_path", "origin_image_path", "ppocr_image_path")]
+                ips = [ip for ip in ips if ip]
+                cand = [base / ip for ip in ips for base in (gist_dir, gist_dir.parent)]
                 hit = next((c for c in cand if c.is_file()), None)
                 if hit is None:
-                    hit = by_stem.get(sid) or (by_stem.get(Path(ip).stem) if ip else None)
+                    hit = by_stem.get(sid) or next((by_stem[Path(ip).stem] for ip in ips if Path(ip).stem in by_stem),
+                                                   None)
                 if hit is not None:
                     out[sid] = hit
     else:
@@ -220,8 +224,9 @@ def polys_mask(polys: Sequence[Poly], size: tuple[int, int], pad: int = 0) -> np
     return dilate(np.asarray(canvas, dtype=bool), int(pad))
 
 
-def band_mask(polys: Sequence[Poly], size: tuple[int, int], pad_x: float = 0.05, pad_y: float = 0.2) -> np.ndarray:
-    """다각형마다 축 정렬 상자를 가로 pad_x·세로 pad_y(상자 높이 대비)만큼 넓힌 띠."""
+def band_mask(polys: Sequence[Poly], size: tuple[int, int], pad: float = 0.2) -> np.ndarray:
+    """다각형마다 축 정렬 상자를 사방으로 (짧은 변 × pad)만큼 넓힌 띠. 짧은 변 기준이라 세로 글자도
+    가로로 지나치게 넓어지지 않는다 (간판 전체가 구멍이 되어 LaMa가 간판을 지워 버리던 문제)."""
     W, H = size
     canvas = Image.new("L", size, 0)
     d = ImageDraw.Draw(canvas)
@@ -229,9 +234,9 @@ def band_mask(polys: Sequence[Poly], size: tuple[int, int], pad_x: float = 0.05,
         if len(p) < 3:
             continue
         xs, ys = [q[0] for q in p], [q[1] for q in p]
-        h = max(ys) - min(ys)
-        x0, x1 = min(xs) - h * pad_x * 4, max(xs) + h * pad_x * 4
-        y0, y1 = min(ys) - h * pad_y, max(ys) + h * pad_y
+        e = min(max(xs) - min(xs), max(ys) - min(ys)) * pad
+        x0, x1 = min(xs) - e, max(xs) + e
+        y0, y1 = min(ys) - e, max(ys) + e
         d.rectangle([max(0, x0), max(0, y0), min(W - 1, x1), min(H - 1, y1)], fill=1)
     return np.asarray(canvas, dtype=bool)
 
@@ -499,6 +504,9 @@ def prepare_scene(img: Image.Image, texts: Sequence[TextBox], n: int, eng: PrepE
                 left, why = b_has_text(s.target, s.mask, dt, ln, cfg)
                 if left:
                     stats.drop(f"b_text_left_{why}")
+                    continue
+                if is_blurred(s.target, s.mask, cfg)[0]:        # LaMa가 큰 구멍을 뭉개 채운 정답 → 버림
+                    stats.blurred("b_target", s.target, s.mask)
                     continue
                 out.append(s)
 

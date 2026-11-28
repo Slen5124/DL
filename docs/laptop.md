@@ -85,6 +85,16 @@ Get-Content outputs\lora\laptop_v1\train.log -Wait -Tail 20 -Encoding UTF8
 - 검증 그림: `outputs\lora\laptop_v1\val_step_0500.jpg` … (입력 | 기본 SD | LoRA)
 - 학습 중 노트북이 잠들지 않게 전원 연결 + 덮개 닫지 않기 (Windows 설정 > 전원 > 절전 '안 함')
 
+### 전처리 → 학습 이어서 (한 번에)
+전처리가 성공하면 학습이 자동으로 시작된다 (실패하면 학습 안 함). 최소화된 창으로 띄우고, 그 창을 닫으면 멈춘다:
+```powershell
+Start-Process powershell -WindowStyle Minimized -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File scripts\laptop_lora_run.ps1"
+Get-Content outputs\lora\laptop_v1\run_all.log -Encoding UTF8                     # 단계 기록 (전처리 시작/끝, 학습 시작/끝)
+Get-Content outputs\lora\laptop_v1\prep.log -Wait -Tail 5 -Encoding UTF8          # 전처리 진행 (50장마다 남은 시간)
+Get-Content outputs\lora\laptop_v1\train.log -Wait -Tail 5 -Encoding UTF8         # 학습 진행 (10단계마다 남은 시간)
+```
+학습만 다시: `... -File scripts\laptop_lora_run.ps1 -SkipPrep`
+
 ## 7. 비교
 ```powershell
 & $PY scripts\compare_lora.py --config configs\laptop_lora.yaml --metric --log outputs\lora\compare_laptop.log
