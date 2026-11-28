@@ -53,3 +53,8 @@ bash scripts/smoke_pod.sh 사진폴더                        # (파드) 빠른 
 
 ## 다음
 2단계 남은 것: 자동 정답 COCO 내보내기, 갤러리 얼굴 블러. 그다음 3단계 처리(블러·지우기·교체)·검사.
+
+## 외부 데이터 출처
+- **GIST-Signboard** (K-STR-Bench의 GIST_Signboard 부분), CC BY 4.0 — 5단계 LoRA 학습(간판 장면 구멍 채우기)에만 사용, 재배포하지 않음.
+  https://huggingface.co/datasets/hoonisone/K-STR-Bench ·
+  Han, Myounghun and Hong, Jin-Hyuk. *K-STR-Bench: A Challenge-Aware Benchmark Suite for Korean Scene Text Recognition.* ACCV 2026.

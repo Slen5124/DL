@@ -2,7 +2,7 @@
 # 숫자는 초기값입니다. 탐지 정답과 사람 판정으로 보정하세요.
 
 switches:
-  use_lora: false          # v2에서 true
+  use_lora: false          # 5단계 LoRA 비교(scripts/compare_lora.py)를 보고 직접 true로 켬
   score_mode: rule         # rule | mlp (v2 선택)
 
 preprocess:
@@ -473,8 +473,14 @@ process:
     # 단색 후보(생성 실패) 탈락: 가짜 글자 검사 전에. 마스크 안 평균 밝기 < dark_mean 이고 표준편차 < dark_std (검은 그림),
     # 또는 후보 전체 표준편차 < any_std (한 가지 색으로 칠해진 그림)
     flat: {dark_mean: 12, dark_std: 6, any_std: 1.0}
-    lora_path: null          # switches.use_lora=true일 때 읽을 LoRA (5단계에서 연결)
+    # switches.use_lora=true일 때 읽을 LoRA (5단계 scripts/lora_train.py가 마지막 단계를 final로 복사).
+    # 폴더가 없으면 LoRA 없이 기본 SD (처리는 그대로 진행)
+    lora_path: models/lora/korean_v1/final
     lora_scale: 0.8
+    # LoRA를 쓰는 클래스. 간판·거리 사진으로만 학습했으므로 얼굴(face) 등 목록에 없는 클래스는 use_lora가 켜져도 기본 SD.
+    # 문서류 = document_classes와 같은 목록
+    lora_classes: [shop_sign, transit_sign, address_sign, apt_unit, license_plate, manual_region,
+                   receipt, parcel_mail, delivery_sticker, screen, ticket, medicine, id_badge]
     prompts:
       default: "clean plain surface, natural texture, no text"
       shop_sign: "a blank plain signboard, flat solid color panel, no text, photo"
@@ -559,3 +565,66 @@ slides:
   color: [128, 128, 128]
   label: "실제 정보 가림"
   label_en: "redacted"       # 한글 폰트가 없을 때
+
+# ---------------------------------------------------------------------------
+# 5단계 한국 간판 LoRA (src/pg/lora/, scripts/gist_download.py · lora_prep.py · lora_train.py · compare_lora.py)
+# 데이터: GIST-Signboard (K-STR-Bench, CC BY 4.0). 우리 사진(raw/)은 학습에 쓰지 않음 (비교 그림에만)
+# ---------------------------------------------------------------------------
+lora:
+  name: korean_v1
+  data:
+    gist_dir: data_ext/gist/GIST_Signboard    # gist_download.py가 받은 곳 (scene_images/ + *.csv)
+    out_dir: data_ext/lora/korean_v1          # 학습 샘플 (git 제외)
+    check_dir: outputs/lora/korean_v1/prep_check   # 눈으로 확인할 그림 (글자 다각형 겹침, 샘플, 버린 흐린 영역)
+    exif_transpose: false    # 장면을 EXIF 회전 반영해서 읽을지 (prep_check의 다각형 위치로 확인 후 결정)
+    min_short: 720           # 짧은 변이 이보다 작은 장면 제외
+    val_scenes: 300          # 장면 ID 순서로 마지막 300장 = 검증 (학습 제외)
+    val_buffer: 30           # 검증 바로 앞 30장도 학습 제외 (걸으며 찍어 이웃 장면에 같은 가게)
+    max_scenes: 3000         # 학습에 쓸 장면 수 상한 (넘으면 장면 ID 순으로 고르게)
+    samples_per_scene: [3, 4]
+    size: 512
+    seed: 0
+    a_ratio: 0.7             # A(글자 없는 곳 구멍 채우기) 비율, 나머지 B(간판 글자 → LaMa 정답)
+    a_crop: [0.3, 0.7]       # A crop 한 변 = 장면 짧은 변 × 이 범위 (처리 때처럼 512로 줄여 생성하는 조건)
+    a_mask_area: [0.05, 0.35]
+    a_mask_shapes: [round_rect, box, band]
+    a_text_pad: 0.03         # 글자(GIST 다각형 + 글자 위치 찾기) 주변 금지 여유 (512 기준 비율)
+    a_det_score: 0.3         # 글자 위치 찾기 점수 이 이상이면 글자로 봄
+    a_face_pad: 0.3          # YuNet 얼굴 상자 넓히기 (얼굴 크기 대비, 한쪽)
+    a_tries: 40              # 구멍 위치 찾기 시도 횟수
+    b_context: 0.5           # B crop: 간판 글자 상자 주변 여유 (process.replace.context와 같게)
+    b_mask_area: [0.02, 0.5]
+    b_dilate: 0.015          # 글자 다각형 넓히기 (512 기준 비율)
+    b_band_prob: 0.5         # B 마스크를 띠(줄 상자)로 만들 확률, 나머지는 다각형 넓힘
+    # 흐린 영역 버리기 (GIST는 얼굴·번호판이 블러됨): 마스크 안 라플라시안 분산 < lap_var_min 이고
+    # 밝기 표준편차 >= flat_std (무늬는 있는데 경계가 뭉개짐) → 흐림. 표준편차가 작은 민무늬 벽·하늘은 흐림 아님.
+    # 512 crop 회색조 0~255 기준 추천 초기값. prep 통계(lap_var 분위수)와 prep_check/blur_*.jpg 보고 조정
+    blur: {lap_var_min: 25, flat_std: 12}
+    val_regions: 100         # 검증 장면의 간판 글자 영역 (학습 중 검증 그림은 앞 8개, 비교 탈락률은 100개)
+    prompt_a: "natural background, no text"
+    prompt_b: "a blank plain signboard, flat solid color panel, no text, photo"
+    jpeg_quality: 95
+  train:
+    model: stable-diffusion-v1-5/stable-diffusion-inpainting   # process.replace.model과 같게 (fp16 가중치)
+    rank: 16
+    alpha: 16
+    target_modules: [to_q, to_k, to_v, to_out.0]   # UNet 어텐션만. 글자 인코더·VAE 고정
+    lr: 1.0e-4
+    warmup: 100
+    batch: 8
+    steps: 4000
+    save_every: 1000
+    mixed_precision: bf16    # bf16 | fp16 | no
+    seed: 42
+    hflip: 0.5
+    grad_clip: 1.0
+    num_workers: 8
+    log_every: 25
+    out_dir: models/lora/korean_v1    # step_1000/ … step_4000/, final/ (마지막 단계 복사)
+    log_dir: outputs/lora/korean_v1   # 검증 그림 val_step_XXXX.jpg, train_log.jsonl
+    val_images: 8
+    val_seed: 1234
+    val_steps: 30
+  compare:
+    seed: 2024               # 영역 i의 시드 = seed + i (기본 SD와 각 단계 LoRA 같게)
+    out_dir: outputs/lora/compare

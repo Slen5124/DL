@@ -151,3 +151,35 @@ python scripts/export_slides.py --session outputs/ui_sessions/1123_120518 output
 가져오기는 5절과 같은 방법 (`outputs` 전체 복사 → PC `outputs\<날짜>\slides\`).
 가림은 처리 전 그림에만: 이름·휴대폰·카드번호·주민번호·예약번호, 택배·배달 스티커·화면·표·약 봉투·사원증·신분증·카드의
 주소 줄, 확정·추정 번호판(판 영역). 간판·주소판·정류장·동호수판·가게 전화는 가리지 않는다 (무엇이 위험했는지 보여야 하므로).
+
+## 8. 5단계 LoRA (한국 간판, GIST-Signboard)
+데이터·가중치·결과는 모두 `/workspace/yunhan/DL` 안 (`data_ext/`, `models/lora/`, `outputs/lora/`). 파드 `.venv`만 사용.
+출처 표기: GIST-Signboard (K-STR-Bench), CC BY 4.0 — 받은 폴더의 `NOTICE.txt`, README "외부 데이터 출처".
+
+매번 (파드):
+```bash
+cd /workspace/yunhan/DL && git pull && source .venv/bin/activate && export HF_HOME=$PWD/hf_cache
+mkdir -p outputs/lora/korean_v1
+```
+
+| 순서 | 명령 (파드) | 예상 시간 | 결과 |
+|---|---|---|---|
+| 받기 | `nohup python scripts/gist_download.py > outputs/lora/gist_download.log 2>&1 &` | 15~40분 | `data_ext/gist/GIST_Signboard/` (13.9GB + 풀린 장면) |
+| 전처리 확인 | `python scripts/lora_prep.py --limit 20` | 2~5분 | `outputs/lora/korean_v1/prep_check/` |
+| 전처리 | `nohup python scripts/lora_prep.py > outputs/lora/korean_v1/prep.log 2>&1 &` | 30~60분 | `data_ext/lora/korean_v1/` (manifest·stats·val) |
+| 학습 확인 | `python scripts/lora_train.py --steps 50 --out-dir models/lora/smoke` | 3~5분 | 저장·검증 그림 한 번 |
+| 학습 | `nohup python scripts/lora_train.py > outputs/lora/korean_v1/train.log 2>&1 &` | 40~60분 | `models/lora/korean_v1/step_*/`, `final/` |
+| 비교 | `nohup python scripts/compare_lora.py --metric > outputs/lora/compare.log 2>&1 &` | 15~20분 | `outputs/lora/compare/MMDD_HHMM/fail_rate.md` |
+
+- 진행 보기: `tail -f <로그>` (Ctrl+C는 보기만 끔), 돌고 있는지: `ps aux | grep -E "gist_download|lora_" | grep -v grep`
+- 받기가 끊기면 같은 명령을 다시 (이어받음). 압축 파일은 자동으로 지우지 않는다. 풀린 것 확인 후 직접:
+  `ls data_ext/gist/GIST_Signboard/scene_images | wc -l` 이 5185 근처면 `rm data_ext/gist/GIST_Signboard/scene_images.tar`
+- 전처리 확인 그림: `polys_*.jpg`(글자 다각형이 글자 위에 있어야 함 — 어긋나면 `--exif on`), `samples.jpg`(왼쪽 입력+구멍, 오른쪽 정답),
+  `blur_dropped.jpg`(버린 흐린 영역 — 선명한 것이 많으면 config `lora.data.blur.lap_var_min`을 낮춤)
+- 학습 중 검증 그림: `outputs/lora/korean_v1/val_step_1000.jpg` … (입력 | 기본 SD | LoRA)
+- 다른 단계를 최종으로: `rm -r models/lora/korean_v1/final && cp -r models/lora/korean_v1/step_3000 models/lora/korean_v1/final`
+- 사진 비교 (2단계 사진 폴더의 요소 id 또는 원본 좌표 상자):
+  `python scripts/compare_lora.py --region outputs/analyze_XXXX/<사진폴더>:3 --region outputs/analyze_XXXX/<사진폴더>:box=100,200,400,300`
+- 처리에 켜기: `configs/default.yaml`의 `switches.use_lora: true` (간판 기본이 '새로 생성'으로 바뀜, 얼굴 등 `lora_classes`에 없는 클래스는 기본 SD)
+- 끝나면 결과 백업 (5절): `outputs/lora`, 그리고 가중치 `models/lora/korean_v1`도 게이트웨이로
+  (`kubectl cp p-knu/djung-gpu-shell-v1-worker-0:/workspace/yunhan/DL/models/lora ~/yunhan-backups/dl/$D-lora`)

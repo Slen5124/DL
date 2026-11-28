@@ -121,17 +121,58 @@ def flat_candidate(back: np.ndarray, mc: np.ndarray, cfg: dict[str, Any], genera
     return float(g.mean(axis=-1).std()) < float(f.get("any_std", 0.0))
 
 
-def make_replace_engine(cfg: dict[str, Any]) -> ReplaceEngine:
-    from pg.models import sd_inpaint
+def active_lora(cfg: dict[str, Any]) -> Optional[str]:
+    """쓸 LoRA 경로: switches.use_lora가 켜져 있고 process.replace.lora_path 폴더가 있을 때만. 없으면 None (기본 SD)."""
     r = _pc(cfg, "replace")
-    use_lora = bool((cfg.get("switches", {}) or {}).get("use_lora"))
-    lora = r.get("lora_path") if use_lora else None
-    if use_lora and (not lora or not project_path(lora).exists()):
-        lora = None                     # 5단계 전: 자리만 있음
-    return lambda image, mask, prompt, negative, seeds: sd_inpaint(
-        r.get("model"), image, mask, prompt, negative, seeds, int(r.get("steps", 30)),
-        float(r.get("guidance", 7.5)), lora, float(r.get("lora_scale", 1.0)),
-        safety_checker=bool(r.get("safety_checker", False)))
+    if not bool((cfg.get("switches", {}) or {}).get("use_lora")):
+        return None
+    lora = r.get("lora_path")
+    if not lora or not project_path(lora).exists():
+        return None                     # 학습 전·경로 오류: 기본 SD로 진행
+    return str(lora)
+
+
+def lora_for_class(cls: str, cfg: dict[str, Any]) -> Optional[str]:
+    """이 클래스 생성에 쓸 LoRA. process.replace.lora_classes에 없는 클래스(face 등)는 None = 기본 SD."""
+    lora = active_lora(cfg)
+    classes = _pc(cfg, "replace").get("lora_classes")
+    if lora is None or (classes is not None and cls not in set(classes)):
+        return None
+    return lora
+
+
+class SdReplaceEngine:
+    """SD 교체 엔진. 그냥 부르면 기본(LoRA 없음), for_class(cls)는 클래스에 맞는 엔진 (lora_for_class)."""
+
+    def __init__(self, cfg: dict[str, Any], sd: Optional[Callable] = None):
+        self.cfg = cfg
+        self._sd = sd
+
+    def _run(self, lora: Optional[str], image, mask, prompt, negative, seeds):
+        sd = self._sd
+        if sd is None:
+            from pg.models import sd_inpaint as sd
+        r = _pc(self.cfg, "replace")
+        return sd(r.get("model"), image, mask, prompt, negative, seeds, int(r.get("steps", 30)),
+                  float(r.get("guidance", 7.5)), lora, float(r.get("lora_scale", 1.0)),
+                  safety_checker=bool(r.get("safety_checker", False)))
+
+    def __call__(self, image, mask, prompt, negative, seeds):
+        return self._run(None, image, mask, prompt, negative, seeds)
+
+    def for_class(self, cls: str) -> ReplaceEngine:
+        lora = lora_for_class(cls, self.cfg)
+        return lambda image, mask, prompt, negative, seeds: self._run(lora, image, mask, prompt, negative, seeds)
+
+
+def make_replace_engine(cfg: dict[str, Any]) -> ReplaceEngine:
+    return SdReplaceEngine(cfg)
+
+
+def engine_for_class(engine: ReplaceEngine, cls: str) -> ReplaceEngine:
+    """클래스별 엔진이 있으면 그것 (LoRA 클래스 규칙), 없으면(테스트 가짜 엔진) 그대로."""
+    f = getattr(engine, "for_class", None)
+    return f(cls) if callable(f) else engine
 
 
 def batch_seeds(cfg: dict[str, Any], batch: int) -> list[int]:
@@ -172,7 +213,8 @@ def replace_candidates(img: np.ndarray, m: np.ndarray, cls: str, engine: Replace
     prompt = prompt or default_prompt                  # 4단계 직접 고른 영역은 사용자가 고른 영어 프롬프트
     alpha = feather_alpha(mc, int(r.get("feather", 8)))
     cands = []
-    for s, (im, flagged) in zip(seeds, engine(pil, mpil, prompt, negative, list(seeds))):
+    gen = engine_for_class(engine, cls)
+    for s, (im, flagged) in zip(seeds, gen(pil, mpil, prompt, negative, list(seeds))):
         back = np.asarray(im.convert("RGB").resize((cw, ch), Image.LANCZOS), dtype=np.uint8)
         flat = flat_candidate(back, mc, cfg, np.asarray(im.convert("RGB")))
         black = bool(flagged) or flat

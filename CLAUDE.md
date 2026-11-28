@@ -12,6 +12,9 @@ SNS에 올릴 사진에서 **위치 노출**(집·동네 특정)과 **신원 노
 - 파일 삭제는 사용자에게 두세 번 확인한 뒤에만.
 - 설명은 쉬운 말로, 결정이 필요한 건 선택지로 묻는다.
 - `schema.py`(공통 형식)와 `configs/default.yaml`(가중치·기준값)은 팀 공통 약속이다. 바꿀 땐 이유를 말하고 테스트를 같이 고친다.
+- **코드는 Python 3.10에서 돌아가야 한다** (파드가 3.10). 3.11 이후 문법·표준 라이브러리 금지
+  (예: `tomllib`, `ExceptionGroup`/`except*`, `typing.Self`, `StrEnum`, `datetime.UTC`, 제네릭 `class A[T]`·`type X = ...`).
+  PC·노트북 .venv가 3.13이라도 마찬가지.
 
 ## 환경
 | 장소 | 용도 | 비고 |
@@ -68,7 +71,7 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
 
 ## 코드 상태
 - 1단계 완료(테스트 26개 통과): schema, config, preprocess, patterns, info, score, pipeline(요소 JSON → 점수), prep_gallery
-- 2단계 코드 작성(PC 가짜 모델 테스트 통과, 파드 실행 확인 전): detect/(gdino·qr·face·scene), verify/(clip_reclass·ocr),
+- 2단계 완료(파드 실행 확인): detect/(gdino·qr·face·scene), verify/(clip_reclass·ocr),
   mask, models(lazy 로더), pipeline.run_stages·build_stages, `python -m pg.analyze` CLI, scripts/smoke_pod.sh
   - 순서: gdino → qr → face → scene → text_scan → clip_reclass → ocr(+다시 읽기) → clip_confirm → mask → 점수.
     좌표·마스크는 작업 사본 기준(analysis.json의 image.scale)
@@ -87,7 +90,7 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
     영어만 있는 자유 글자는 동네 단서 아님, 포함 관계 중복 제거(contain_keep_pairs 예외). 결과 확인: scripts/summarize.py
   - window_view는 창문 영역을 몰라 기본 keep(점수에만 반영)
 - 2단계 남은 것: 자동 정답 COCO 내보내기, 갤러리 얼굴 블러
-- 3단계 코드 작성(PC 가짜 엔진 테스트 통과, 파드 실행 확인 전): src/pg/process/ (masks·ops·qa·core·__main__),
+- 3단계 완료(파드 실행 확인): src/pg/process/ (masks·ops·qa·core·__main__),
   `python -m pg.process --analysis <2단계 결과>`, scripts/smoke_pod_process.sh
   - 4단계에서 쓸 함수: process.core.resolve_actions + run_with_qa (이미지 + 요소 + 처리 선택 → 결과)
   - 방향: 블러는 기본값으로 쓰지 않음 (재시도 마지막 안전장치·사용자 선택만). 기본은 새로 생성(SD) 또는 지우고 채우기(LaMa)
@@ -105,7 +108,7 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
   - SD 후보는 가짜 글자 검사(글자 위치 찾기, 마스크 안 면적 1%·0.4%)로 탈락. 재분석의 새 요소는 new_found로 기록만,
     점수 after / after_known(새로 발견 제외)
   - LaMa는 models/big-lama.pt, config 해시(sha256 없으면 md5)가 다르면 Telea로 대체
-- 4단계 화면 작성(PC에서 가짜 모델로 화면 흐름 확인, 파드 실행 확인 전): `python -m pg.app` (gradio 6.32.0 고정)
+- 4단계 완료(파드에서 화면 띄워 사용 확인): `python -m pg.app` (gradio 6.32.0 고정)
   - 로직은 src/pg/ui_logic.py(테스트 대상), 화면은 src/pg/app.py. 127.0.0.1 전용, share 금지(코드 고정)
   - 세션: outputs/ui_sessions/<시각>/ (photo/ 2단계 결과, actions.json, round1/ safe.jpg·compare.png …).
     gradio 임시 파일은 outputs/ui_sessions/_gradio_tmp (GRADIO_TEMP_DIR, 시작 때 남은 파일 목록만 알림)
@@ -137,7 +140,25 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
   - make_story·compare.png(3단계 CLI·4단계 round)·내보내기 모두 기본 켜짐(--no-redact로 끔). 4단계 화면 슬라이더는 원본 그대로
   - 4단계 '발표용 내보내기' 버튼 → outputs/slides/<세션>/photo_01_{side,before,after,zooms,story}.* (+ panels/),
     여러 장은 scripts/export_slides.py. 파일 이름은 번호만 (원래 사진 이름 안 씀), after는 safe.jpg 그대로 복사
-- 이후: 5단계 LoRA, 6단계 증류, 7단계 평가
+- **파드 실행 결과 (v2 일상 사진 104장)**: 2단계 분석 + 3단계 처리 오류 0. 처리 204곳 중 블러 대체 13곳(6.4%),
+  SD 안전 필터를 끈 뒤 단색 후보 탈락 0. SAM ViT-H 파드 확인(상자 8개 0.43초, GPU 4.6GB). 4단계 화면 파드에서 사용 확인.
+- 남은 수정 (LoRA 다음): ① 처리 후 점수가 재분석의 흔들림(같은 곳을 다르게 읽음)까지 담는 문제,
+  ② 영수증 줄 지우기가 옆 줄 때문에(가짜 글자 검사에 걸려) 블러로 가는 문제
+- 5단계 LoRA 코드 작성(PC 가짜 테스트 통과, 파드 실행 전): src/pg/lora/ (gist·data·prep·train·compare), config `lora:`
+  - 데이터: GIST-Signboard(K-STR-Bench, CC BY 4.0, 출처 README) 장면만 `scripts/gist_download.py` → data_ext/gist/ (git 제외).
+    우리 사진은 학습에 안 씀(비교 그림만). 짧은 변 720 미만 제외, 장면 ID 순 마지막 300장 검증 + 앞 30장 버퍼 학습 제외,
+    학습 장면 상한 3,000(고르게), 장면당 3~4샘플
+  - `scripts/lora_prep.py`: A 70%(글자·얼굴 피한 구멍, 정답=원본, "natural background, no text") /
+    B 30%(간판 글자 구멍, 정답=LaMa, 가짜 글자 검사+OCR로 글자 남으면 버림, 빈 간판 문장). 마스크 안이 흐리면
+    (라플라시안 분산 < 25 이고 밝기 표준편차 ≥ 12, lora.data.blur) 버림. 결과 data_ext/lora/korean_v1/ (manifest·stats·split·val),
+    확인 그림 outputs/lora/korean_v1/prep_check/
+  - `scripts/lora_train.py`: UNet 어텐션 LoRA 랭크16·alpha16·lr 1e-4·배치8·4,000단계·bf16, 1,000단계마다
+    models/lora/korean_v1/step_XXXX/ + 검증 그림(기본 SD와 나란히), 마지막 단계 → final/ (process.replace.lora_path)
+  - `scripts/compare_lora.py`: --metric(검증 간판 영역 100개 가짜 글자 탈락률 표, 기본 vs 단계별), --region 사진폴더:id|box=…
+    (처리 전 발표용 가림 | 기본 | LoRA, 단계별 줄). 결과 outputs/lora/compare/
+  - 처리 연결: switches.use_lora(기본 false, 비교 보고 켬) + lora_path 폴더가 있을 때만 LoRA.
+    process.replace.lora_classes(간판·판·직접 영역·문서류)만 LoRA, 얼굴 등은 기본 SD (ops.SdReplaceEngine.for_class)
+- 이후: 6단계 증류, 7단계 평가
 
 ## 자주 쓰는 명령
 ```bash
@@ -157,4 +178,8 @@ python scripts/smoke_sam.py                           # 파드 SAM 윤곽 빠른
 python -m pg.app --label raw/eval --labeler 이름     # 정답 표시 모드 (정답은 raw/labels/)
 python scripts/ui_fake_demo.py --label                # 정답 표시 모드를 합성 사진으로 확인
 python scripts/prep_gallery.py --raw raw --clean clean --meta meta
+python scripts/gist_download.py                       # 5단계 GIST 받기 (파드, nohup, docs/server.md 8절)
+python scripts/lora_prep.py --limit 20                # 5단계 학습 데이터 빠른 확인 (전체는 --limit 없이)
+python scripts/lora_train.py                          # 5단계 LoRA 학습 (파드, nohup)
+python scripts/compare_lora.py --metric               # 5단계 기본 SD vs LoRA 탈락률 표 (+ --region 사진폴더:id)
 ```

@@ -13,3 +13,6 @@ models/
 .venv/
 *.egg-info/
 paddle_cache/
+
+# 외부 데이터셋 (GIST-Signboard 등, 파드에서 받음)
+data_ext/
