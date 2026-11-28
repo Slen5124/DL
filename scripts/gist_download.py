@@ -19,11 +19,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from pg.lora.logutil import make_logger  # noqa: E402
+
 from pg.lora import gist  # noqa: E402
 
 
-def log(msg: str) -> None:
-    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+log = make_logger()          # main에서 --log가 있으면 파일에도
 
 
 def main() -> int:
@@ -33,7 +34,10 @@ def main() -> int:
     ap.add_argument("--no-extract", action="store_true")
     ap.add_argument("--inspect-only", action="store_true")
     ap.add_argument("--force", action="store_true", help="남은 공간이 부족해 보여도 진행")
+    ap.add_argument("--log", default=None, help="로그 파일 (UTF-8, 백그라운드 실행용)")
     a = ap.parse_args()
+    global log
+    log = make_logger(a.log)
 
     out = Path(a.out)
     out = out if out.is_absolute() else ROOT / out

@@ -1,0 +1,97 @@
+# 노트북에서 5단계 LoRA 학습 (서버가 안 될 때)
+
+노트북: Windows, RTX 4060 Laptop 8GB, anaconda. 프로젝트 `C:\yunhan\DL\privacy-guard`.
+서버 설정(`configs/default.yaml`)은 그대로 두고, 노트북은 `configs/laptop_lora.yaml`(default 위에 덮어쓰기)을 쓴다.
+테스트용 `.venv`(Python 3.13)는 그대로, 학습은 conda 환경 `pg-train`(Python 3.10, 파드와 같은 버전).
+데이터·가중치·결과는 전부 프로젝트 안 git 제외 폴더: `data_ext/`, `hf_cache/`, `models/`, `paddle_cache/`, `outputs/`.
+
+| 항목 | 파드 | 노트북 |
+|---|---|---|
+| 장면 상한 / 장면당 샘플 | 3,000 / 3~4 | 1,000 / 3 |
+| 배치 × 누적 | 8 × 1 | 2 × 4 (실효 8) |
+| 단계 / 저장 | 4,000 / 1,000마다 | 2,000 / 500마다 |
+| 정밀도 | bf16, 고정 가중치 fp32 | fp16, 고정 가중치 fp16, gradient checkpointing |
+| 결과 | `models/lora/korean_v1/` | `models/lora/laptop_v1/` |
+
+모든 명령은 **노트북 PowerShell**, 프로젝트 폴더에서. 새 창을 열 때마다 0번을 먼저.
+
+## 0. 매번 (새 PowerShell 창)
+```powershell
+cd C:\yunhan\DL\privacy-guard
+$PY = "$env:USERPROFILE\anaconda3\envs\pg-train\python.exe"
+$env:HF_HOME = "$PWD\hf_cache"
+$env:PYTHONUTF8 = "1"
+```
+
+## 1. 디스크·GPU 드라이버 확인
+```powershell
+Get-PSDrive C | Select-Object @{n='남은GB';e={[math]::Round($_.Free/1GB,1)}}     # 40GB 이상 필요
+nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv               # 드라이버 525 이상이면 cu124 torch OK
+```
+
+## 2. conda 환경 + 설치
+```powershell
+conda create -y -n pg-train python=3.10
+& $PY -m pip install --upgrade pip
+& $PY -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
+& $PY -m pip install -e ".[dev]" "diffusers>=0.27" "transformers>=4.40" accelerate peft safetensors "huggingface_hub>=0.23" paddlepaddle "paddleocr>=3,<4"
+$v = & $PY -c "import importlib.metadata as m; print(m.version('paddlex'))"; & $PY -m pip install "paddlex[ocr-core]==$v"
+& $PY -m pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python-headless
+& $PY -m pip install --force-reinstall --no-deps opencv-contrib-python==4.10.0.84
+& $PY -c "import torch, diffusers, peft, paddle, cv2; print('torch', torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0)); print('diffusers', diffusers.__version__, 'peft', peft.__version__, 'paddle', paddle.__version__, 'cv2', cv2.__version__)"
+& $PY -m pytest -q
+```
+
+## 3. 가중치 받기 (SD 1.5 인페인팅 fp16, LaMa, YuNet, PaddleOCR → hf_cache·models·paddle_cache)
+```powershell
+& $PY scripts\download_models.py --only-lora
+```
+LaMa 줄에 "config sha256과 일치"가 나와야 한다 (아니면 B 정답이 Telea가 되므로 전처리가 멈춤).
+
+## 4. GIST 받기 (13.9GB + 풀기)
+```powershell
+& $PY scripts\gist_download.py --csv-only          # 표만 먼저, points 형식 확인
+& $PY scripts\gist_download.py --log outputs\lora\gist_download.log
+```
+끊기면 같은 명령을 다시 실행 (이어받음). 압축 파일은 자동으로 지우지 않음. 풀린 것 확인 후 공간이 필요하면:
+`(Get-ChildItem data_ext\gist\GIST_Signboard\scene_images).Count` 가 5185 근처면 `Remove-Item data_ext\gist\GIST_Signboard\scene_images.tar`
+
+## 5. 전처리
+```powershell
+& $PY scripts\lora_prep.py --config configs\laptop_lora.yaml --limit 20
+```
+확인: `outputs\lora\laptop_v1\prep_check\` — `polys_*.jpg`(다각형이 글자 위에? 어긋나면 `--exif on`),
+`samples.jpg`(왼쪽 입력+구멍 / 오른쪽 정답), `blur_dropped.jpg`(버린 흐린 영역), `stats.json`.
+전체 (백그라운드, 창을 닫아도 계속):
+```powershell
+Start-Process -FilePath $PY -WorkingDirectory $PWD -WindowStyle Hidden -RedirectStandardError outputs\lora\laptop_v1\prep.err -ArgumentList "scripts\lora_prep.py --config configs\laptop_lora.yaml --log outputs\lora\laptop_v1\prep.log"
+Get-Content outputs\lora\laptop_v1\prep.log -Wait -Tail 20 -Encoding UTF8      # 보기 (Ctrl+C는 보기만 끔)
+```
+
+## 6. 학습
+메모리·속도 확인 (검증 그림 없이 20단계, 마지막 줄 '속도·메모리: … 최대 GPU 메모리 …GB … 들어감/넘침 위험'):
+```powershell
+& $PY scripts\lora_train.py --config configs\laptop_lora.yaml --steps 20 --no-val --out-dir models\lora\smoke
+```
+넘침 위험이거나 'CUDA out of memory'면 `configs\laptop_lora.yaml`의 `attention: slicing`으로 바꿔 다시.
+전체 (백그라운드):
+```powershell
+Start-Process -FilePath $PY -WorkingDirectory $PWD -WindowStyle Hidden -RedirectStandardError outputs\lora\laptop_v1\train.err -ArgumentList "scripts\lora_train.py --config configs\laptop_lora.yaml --log outputs\lora\laptop_v1\train.log"
+Get-Content outputs\lora\laptop_v1\train.log -Wait -Tail 20 -Encoding UTF8
+```
+- 돌고 있는지: `Get-Process python | Select-Object Id, CPU, StartTime` / GPU: `nvidia-smi`
+- 멈추기: `Stop-Process -Id <Id>` (저장된 step_XXXX는 남음)
+- 오류가 나면 `train.err` 끝부분: `Get-Content outputs\lora\laptop_v1\train.err -Tail 40`
+- 검증 그림: `outputs\lora\laptop_v1\val_step_0500.jpg` … (입력 | 기본 SD | LoRA)
+- 학습 중 노트북이 잠들지 않게 전원 연결 + 덮개 닫지 않기 (Windows 설정 > 전원 > 절전 '안 함')
+
+## 7. 비교
+```powershell
+& $PY scripts\compare_lora.py --config configs\laptop_lora.yaml --metric --log outputs\lora\compare_laptop.log
+& $PY scripts\compare_lora.py --config configs\laptop_lora.yaml --region outputs\<2단계폴더>\<사진폴더>:<요소id>
+```
+결과 `outputs\lora\compare_laptop\MMDD_HHMM\` (fail_rate.md, metric_examples.jpg, region_01_side.jpg …).
+
+## 서버가 돌아오면
+노트북 결과(`models\lora\laptop_v1\final`)를 처리에 쓰려면 3단계를 `--config configs\laptop_lora.yaml`로 돌리거나,
+파드로 옮겨 `process.replace.lora_path`를 그 폴더로. 서버에서 다시 학습하면 `docs/server.md` 8절 그대로.

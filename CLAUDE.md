@@ -158,6 +158,10 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
     (처리 전 발표용 가림 | 기본 | LoRA, 단계별 줄). 결과 outputs/lora/compare/
   - 처리 연결: switches.use_lora(기본 false, 비교 보고 켬) + lora_path 폴더가 있을 때만 LoRA.
     process.replace.lora_classes(간판·판·직접 영역·문서류)만 LoRA, 얼굴 등은 기본 SD (ops.SdReplaceEngine.for_class)
+  - 노트북 학습(서버 다운 대비, docs/laptop.md): Windows RTX 4060 8GB, conda `pg-train`(Python 3.10), `configs/laptop_lora.yaml`
+    (`extends: default.yaml`로 덮어쓰기 — pg.config.load_config). 장면 1,000·장면당 3, 배치 2×누적 4, 2,000단계, 500마다 저장,
+    fp16 + 고정 가중치 fp16 + gradient checkpointing. 결과 laptop_v1 폴더. 스크립트는 `--config`, `--log`(UTF-8 파일) 받음,
+    `lora_train.py --steps 20 --no-val`로 최대 GPU 메모리·속도 확인. 가중치 `download_models.py --only-lora`
 - 이후: 6단계 증류, 7단계 평가
 
 ## 자주 쓰는 명령

@@ -612,8 +612,12 @@ lora:
     lr: 1.0e-4
     warmup: 100
     batch: 8
+    grad_accum: 1            # 기울기 누적 (노트북은 배치 2 × 4, configs/laptop_lora.yaml)
     steps: 4000
     save_every: 1000
+    gradient_checkpointing: false
+    weight_dtype: fp32       # 고정 가중치 정밀도 fp32 | fp16 | bf16 (LoRA 파라미터는 항상 fp32)
+    attention: sdpa          # sdpa | slicing
     mixed_precision: bf16    # bf16 | fp16 | no
     seed: 42
     hflip: 0.5

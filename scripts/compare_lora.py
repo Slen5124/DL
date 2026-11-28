@@ -21,6 +21,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from pg.lora.logutil import make_logger  # noqa: E402
+
 from PIL import Image  # noqa: E402
 
 from pg.config import load_config, project_path  # noqa: E402
@@ -28,8 +30,7 @@ from pg.lora import compare as C  # noqa: E402
 from pg.lora.train import grid  # noqa: E402
 
 
-def log(msg: str) -> None:
-    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+log = make_logger()          # main에서 --log가 있으면 파일에도
 
 
 def real_engine_factory(cfg):
@@ -55,7 +56,10 @@ def main() -> int:
     ap.add_argument("--scale", type=float, default=None, help="LoRA 세기 (기본 process.replace.lora_scale)")
     ap.add_argument("--no-redact", action="store_true")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--log", default=None, help="로그 파일 (UTF-8, 백그라운드 실행용)")
     a = ap.parse_args()
+    global log
+    log = make_logger(a.log)
     if not a.metric and not a.region:
         ap.error("--metric 또는 --region 중 하나는 필요")
 

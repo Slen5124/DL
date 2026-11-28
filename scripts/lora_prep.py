@@ -15,12 +15,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from pg.lora.logutil import make_logger  # noqa: E402
+
 from pg.config import load_config  # noqa: E402
 from pg.lora import prep  # noqa: E402
 
 
-def log(msg: str) -> None:
-    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+log = make_logger()          # main에서 --log가 있으면 파일에도
 
 
 def main() -> int:
@@ -30,7 +31,10 @@ def main() -> int:
     ap.add_argument("--check", type=int, default=6, help="글자 다각형 확인 그림 수")
     ap.add_argument("--exif", choices=["on", "off"], default=None, help="config lora.data.exif_transpose 덮어쓰기")
     ap.add_argument("--allow-telea", action="store_true", help="LaMa가 없어도 진행 (권장 안 함)")
+    ap.add_argument("--log", default=None, help="로그 파일 (UTF-8, 백그라운드 실행용)")
     a = ap.parse_args()
+    global log
+    log = make_logger(a.log)
 
     cfg = load_config(a.config)
     if a.exif:

@@ -4,6 +4,8 @@
     python scripts/download_models.py --skip-sd    # SD 1.5 인페인팅 빼고
     python scripts/download_models.py --only-lama  # LaMa(지우기) 가중치만
     python scripts/download_models.py --only-sam   # SAM(윤곽 마스크) 가중치만 (config sam.model, 기본 sam-vit-huge 약 2.5GB)
+    python scripts/download_models.py --only-lora  # 5단계 LoRA 학습·비교에 필요한 것만: SD 1.5 인페인팅 fp16, LaMa, YuNet,
+                                                   # PaddleOCR 글자 위치 찾기·한국어 읽기 (paddle_cache/, 설치돼 있으면)
 
 PaddleOCR 한국어 모델은 OCR을 처음 실행할 때 자동으로 받는다 (paddle_cache/).
 LaMa는 models/big-lama.pt 로 받고, config process.erase 의 sha256(없으면 md5)과 비교한다.
@@ -127,16 +129,39 @@ def fetch_lama() -> bool:
     return ok
 
 
+def fetch_paddle() -> bool:
+    """PaddleOCR 글자 위치 찾기·한국어 읽기 모델을 한 번 불러서 paddle_cache/에 받는다 (config ocr)."""
+    print("- PaddleOCR (글자 위치 찾기 + 한국어 읽기)")
+    try:
+        import numpy as np
+        sys.path.insert(0, str(ROOT / "src"))
+        from pg.models import paddle_ocr_batch, text_det_batch
+        o = (yaml.safe_load((ROOT / "configs" / "default.yaml").read_text(encoding="utf-8")) or {}).get("ocr", {})
+        text_det_batch([np.full((64, 64, 3), 255, np.uint8)], o)
+        paddle_ocr_batch([np.full((48, 160, 3), 255, np.uint8)], o)
+        print(f"  완료 → {ROOT / o.get('cache_dir', 'paddle_cache')}")
+        return True
+    except Exception as ex:
+        print(f"  실패: {type(ex).__name__}: {ex}")
+        return False
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-sd", action="store_true", help="SD 1.5 인페인팅 가중치는 받지 않음")
     ap.add_argument("--only-lama", action="store_true", help="LaMa(지우기) 가중치만 받음")
     ap.add_argument("--only-sam", action="store_true", help="SAM(윤곽 마스크) 가중치만 받음")
+    ap.add_argument("--only-lora", action="store_true", help="5단계 LoRA용만 (SD 인페인팅, LaMa, YuNet, PaddleOCR)")
     args = ap.parse_args()
     if args.only_lama:
         sys.exit(0 if fetch_lama() else 1)
     if args.only_sam:
         sys.exit(0 if fetch_sam() else 1)
+    if args.only_lora:
+        results = [fetch_hf(*SD_MODEL), fetch_yunet(), fetch_lama(), fetch_paddle()]
+        failed = results.count(False)
+        print(f"\nLoRA용 가중치 준비: 성공 {len(results) - failed}, 실패 {failed}")
+        sys.exit(1 if failed else 0)
 
     results = [fetch_hf(*m) for m in HF_MODELS]
     if not args.skip_sd:
