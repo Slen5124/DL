@@ -106,6 +106,24 @@ Get-Content outputs\lora\laptop_v1\train.log -Wait -Tail 5 -Encoding UTF8       
 - 일부 단계만: `--steps 2000` (쉼표로 여러 개), `--no-base`. 시드는 영역 번호라 나눠 돌려도 같은 조건.
 - 발표용 한 장: `--showcase 2000` → `showcase.jpg` (기본 SD 가짜 글자 vs LoRA 빈 간판 8곳, 탈락률 제목)
 
+## 8. 4단계 화면을 LoRA를 켠 채로 (사진 올리기 → 분석 → 선택 → 처리 → 결과·발표용 내보내기)
+설정 `configs/laptop_app.yaml` (default 위에 덮어쓰기, 서버 설정은 그대로):
+`use_lora: true` + `lora_path: models/lora/laptop_v1/final`, SD 파이프라인 하나를 기본 SD·LoRA가 같이 씀(`share_pipeline` —
+따로 두면 2벌 약 4.4GB), SAM ViT-B, VAE slicing, 한글 글꼴 맑은 고딕(compare.png·발표용 그림).
+
+처음 한 번:
+```powershell
+& $PY -m pip install gradio==6.32.0 pyzbar                                         # pg-train에 화면·QR 해독
+& $PY scripts\download_models.py --only-sam --config configs\laptop_app.yaml        # SAM ViT-B (0.36GB)
+```
+화면 띄우기 (한 줄) → 브라우저 **http://127.0.0.1:7860** (미리 불러오기 약 25초 뒤), 끄기는 그 창에서 Ctrl+C:
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\laptop_app.ps1
+```
+노트북 실측 (간판 사진 1장, 1920×1440): 미리 불러오기 22초(GPU 3.8GB), 분석 18~24초, 처리(요소 9곳, 재분석 포함) 173초,
+발표용 내보내기 1초. 최대 GPU 할당 5.35GB(분석 때) / 예약 6.8GB, 분석·처리를 두 번 해도 늘지 않음.
+사진 면적 10%가 넘는 간판은 기본이 '지우기'(경고) — 화면에서 '새로 생성'을 고르면 LoRA로 생성.
+
 ## 서버가 돌아오면
-노트북 결과(`models\lora\laptop_v1\final`)를 처리에 쓰려면 3단계를 `--config configs\laptop_lora.yaml`로 돌리거나,
-파드로 옮겨 `process.replace.lora_path`를 그 폴더로. 서버에서 다시 학습하면 `docs/server.md` 8절 그대로.
+노트북 LoRA를 파드로 옮겨 쓰기: `docs/server.md` 8-1절 (게이트웨이 거쳐 `models/lora/korean_v1/final`로, 게이트웨이 사본은
+바로 지움, 파드에서는 `--config configs/pod_lora.yaml`). 서버에서 다시 학습하면 `docs/server.md` 8절 그대로.

@@ -165,6 +165,9 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
   - **노트북 학습 결과 (11/29)**: 장면 1,000 → 샘플 2,364(A 1,815 / B 549), 2,000단계 132분, GPU 최대 3.75GB.
     가짜 글자 탈락률(검증 100곳) 기본 SD 58% → LoRA 500 13% / 1000 18% / 1500 13% / 2000 13%. 추천 2000(= final).
     발표용 outputs/lora/compare_laptop/1129_1117/showcase.jpg. 아직 switches.use_lora false (켜는 건 사용자 결정)
+  - **노트북 4단계 화면 LoRA 켜고 사용**: `scripts/laptop_app.ps1` (configs/laptop_app.yaml: use_lora, laptop_v1/final,
+    `process.replace.share_pipeline`=기본 SD·LoRA가 파이프라인 하나를 어댑터 켜고 끄며 같이 씀, SAM ViT-B, VAE slicing,
+    글꼴 맑은 고딕). 실측 최대 GPU 5.35GB(분석 때), 처리 173초/9곳. 파드로 옮기기 docs/server.md 8-1, 파드는 configs/pod_lora.yaml
   - 비교는 모델마다 models.release_sd_inpaint()로 파이프라인을 내린다 (LoRA 경로마다 파이프라인이 따로 캐시돼
     8GB에서 4번째 모델부터 넘쳐 5시간 걸렸음). compare_lora `--steps`, `--no-base`, `--showcase N`
 - 위험 설명·사람 평가 (docs/human_eval.md): 점수는 그대로, 위에 설명을 얹음

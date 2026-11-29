@@ -4,6 +4,7 @@
     python scripts/download_models.py --skip-sd    # SD 1.5 인페인팅 빼고
     python scripts/download_models.py --only-lama  # LaMa(지우기) 가중치만
     python scripts/download_models.py --only-sam   # SAM(윤곽 마스크) 가중치만 (config sam.model, 기본 sam-vit-huge 약 2.5GB)
+    python scripts/download_models.py --only-sam --config configs/laptop_app.yaml   # 노트북: sam-vit-base (약 0.4GB)
     python scripts/download_models.py --only-lora  # 5단계 LoRA 학습·비교에 필요한 것만: SD 1.5 인페인팅 fp16, LaMa, YuNet,
                                                    # PaddleOCR 글자 위치 찾기·한국어 읽기 (paddle_cache/, 설치돼 있으면)
     python scripts/download_models.py --only-analyze  # 2단계 분석(점수)용만: G-DINO tiny·CLIP B/16(safetensors만, 약 1.3GB),
@@ -58,8 +59,16 @@ def fetch_hf(desc: str, repo: str, patterns) -> bool:
         return False
 
 
+CONFIG = [None]          # --config (extends 포함, pg.config.load_config). 없으면 configs/default.yaml
+
+
 def sam_model_id() -> str:
-    cfg = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text(encoding="utf-8")) or {}
+    if CONFIG[0]:
+        sys.path.insert(0, str(ROOT / "src"))
+        from pg.config import load_config
+        cfg = load_config(CONFIG[0])
+    else:
+        cfg = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text(encoding="utf-8")) or {}
     return str((cfg.get("sam", {}) or {}).get("model", "facebook/sam-vit-huge"))
 
 
@@ -160,8 +169,10 @@ def main() -> None:
     ap.add_argument("--only-lama", action="store_true", help="LaMa(지우기) 가중치만 받음")
     ap.add_argument("--only-sam", action="store_true", help="SAM(윤곽 마스크) 가중치만 받음")
     ap.add_argument("--only-lora", action="store_true", help="5단계 LoRA용만 (SD 인페인팅, LaMa, YuNet, PaddleOCR)")
+    ap.add_argument("--config", default=None, help="SAM 모델 이름을 읽을 설정 (예: configs/laptop_app.yaml → sam-vit-base)")
     ap.add_argument("--only-analyze", action="store_true", help="2단계 분석용만 (G-DINO tiny, CLIP B/16, YuNet, PaddleOCR)")
     args = ap.parse_args()
+    CONFIG[0] = args.config
     if args.only_analyze:
         results = [fetch_hf(*m) for m in ANALYZE_MODELS] + [fetch_yunet(), fetch_paddle()]
         failed = results.count(False)

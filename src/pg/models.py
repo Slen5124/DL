@@ -436,24 +436,65 @@ def sd_load_kwargs(safety_checker: bool = False) -> dict[str, Any]:
     return {} if safety_checker else {"safety_checker": None, "requires_safety_checker": False}
 
 
+def _sd_memory_opts(pipe, opts: Optional[dict]) -> None:
+    """메모리 절약 옵션 (process.replace.attention_slicing·vae_slicing). 없는 메서드는 건너뜀."""
+    o = opts or {}
+    if o.get("attention_slicing") and hasattr(pipe, "enable_attention_slicing"):
+        pipe.enable_attention_slicing()
+    if o.get("vae_slicing"):
+        vae = getattr(pipe, "vae", None)
+        fn = getattr(vae, "enable_slicing", None) or getattr(pipe, "enable_vae_slicing", None)
+        if fn is not None:
+            fn()
+
+
+def _load_sd(model_id: str, safety_checker: bool, loader: Optional[Callable]):
+    dev = device()
+    if loader is None:
+        from diffusers import StableDiffusionInpaintPipeline
+        loader = StableDiffusionInpaintPipeline.from_pretrained
+    try:
+        import torch
+        dtype = torch.float16 if dev == "cuda" else torch.float32
+    except ImportError:                       # PC 테스트(가짜 로더, torch 없음)
+        dtype = None
+    pipe = loader(model_id, variant="fp16", torch_dtype=dtype, **sd_load_kwargs(safety_checker))
+    pipe = pipe.to(dev)
+    pipe.set_progress_bar_config(disable=True)
+    return pipe
+
+
 def get_sd_inpaint(model_id: str, lora_path: str | Path | None = None, safety_checker: bool = False,
-                   loader: Optional[Callable] = None):
+                   loader: Optional[Callable] = None, share: bool = False, opts: Optional[dict] = None):
     """SD 1.5 인페인팅 파이프라인 (한 번 로드해서 재사용). 안전 필터는 기본 끔 (sd_load_kwargs).
-    lora_path가 있으면 LoRA를 붙인다 (5단계에서 연결할 자리). loader: 테스트용 가짜 from_pretrained."""
+    lora_path가 있으면 LoRA를 붙인다. loader: 테스트용 가짜 from_pretrained.
+    share=True (process.replace.share_pipeline): 기본 SD와 LoRA가 파이프라인 하나를 같이 씀 — LoRA는 어댑터로 한 번만
+    올리고, LoRA가 필요 없을 때(얼굴 등 lora_classes 밖)는 disable_lora. share=False면 LoRA 경로마다 파이프라인이 따로
+    (8GB GPU에서는 기본+LoRA 2벌이 부담). opts: 메모리 절약 옵션 (_sd_memory_opts)."""
+    if share:
+        key = ("sd_inpaint", model_id, "shared", bool(safety_checker))
+        if key not in _CACHE:
+            pipe = _load_sd(model_id, safety_checker, loader)
+            _sd_memory_opts(pipe, opts)
+            pipe._pg_loras = {}                   # LoRA 경로 → 어댑터 이름
+            _CACHE[key] = pipe
+        pipe = _CACHE[key]
+        loras = pipe._pg_loras
+        if lora_path:
+            want = str(project_path(lora_path))
+            if want not in loras:
+                name = f"pg_lora_{len(loras)}"
+                pipe.load_lora_weights(want, adapter_name=name)
+                loras[want] = name
+            pipe.set_adapters([loras[want]])
+            pipe.enable_lora()
+        elif loras:
+            pipe.disable_lora()                   # 기본 SD (어댑터는 올려 둔 채 끔)
+        return pipe
     key = ("sd_inpaint", model_id, str(lora_path) if lora_path else None, bool(safety_checker))
     if key not in _CACHE:
-        dev = device()
-        if loader is None:
-            from diffusers import StableDiffusionInpaintPipeline
-            loader = StableDiffusionInpaintPipeline.from_pretrained
-        try:
-            import torch
-            dtype = torch.float16 if dev == "cuda" else torch.float32
-        except ImportError:                       # PC 테스트(가짜 로더, torch 없음)
-            dtype = None
-        pipe = loader(model_id, variant="fp16", torch_dtype=dtype, **sd_load_kwargs(safety_checker))
-        pipe = pipe.to(dev)
-        pipe.set_progress_bar_config(disable=True)
+        pipe = _load_sd(model_id, safety_checker, loader)
+        _sd_memory_opts(pipe, opts)
         if lora_path:
             pipe.load_lora_weights(str(project_path(lora_path)))
         _CACHE[key] = pipe
@@ -489,6 +530,18 @@ def release_sd_inpaint() -> int:
     return len(keys)
 
 
+def free_cuda_cache() -> None:
+    """torch가 잡아 둔 빈 GPU 메모리를 돌려줌 (모델은 그대로). 분석·처리를 번갈아 할 때 예약 메모리가 쌓여 보이지 않게."""
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
 def gpu_memory_gb() -> Optional[dict[str, float]]:
     """GPU 사용량(GB): allocated·reserved(이 프로세스 torch), used(장치 전체 = 전체 − 남은). GPU 없으면 None."""
     try:
@@ -505,10 +558,12 @@ def gpu_memory_gb() -> Optional[dict[str, float]]:
 
 def sd_inpaint(model_id: str, image, mask_image, prompt: str, negative: str, seeds: Sequence[int],
                steps: int = 30, guidance: float = 7.5, lora_path=None, lora_scale: float = 1.0,
-               safety_checker: bool = False) -> list[tuple[Any, bool]]:
-    """후보 len(seeds)장 생성 → [(PIL 이미지, 안전 필터에 걸렸는지)]. 필터를 끄면 항상 False."""
+               safety_checker: bool = False, share: bool = False,
+               opts: Optional[dict] = None) -> list[tuple[Any, bool]]:
+    """후보 len(seeds)장 생성 → [(PIL 이미지, 안전 필터에 걸렸는지)]. 필터를 끄면 항상 False.
+    share·opts: get_sd_inpaint (파이프라인 하나 같이 쓰기, 메모리 절약 옵션)."""
     import torch
-    pipe = get_sd_inpaint(model_id, lora_path, safety_checker)
+    pipe = get_sd_inpaint(model_id, lora_path, safety_checker, share=share, opts=opts)
     dev = device()
     gens = [torch.Generator(device=dev).manual_seed(int(s)) for s in seeds]
     n = len(seeds)

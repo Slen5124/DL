@@ -1,0 +1,6 @@
+# 파드에서 LoRA를 켜고 처리·화면 (노트북에서 학습해 옮긴 models/lora/korean_v1/final 포함).
+#   python -m pg.app --config configs/pod_lora.yaml / python -m pg.process --config configs/pod_lora.yaml …
+# default.yaml(팀 공통 약속)의 use_lora는 그대로 false — 비교를 보고 팀이 정할 때까지 이 파일로만 켬.
+extends: default.yaml
+switches:
+  use_lora: true

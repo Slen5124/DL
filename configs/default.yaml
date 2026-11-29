@@ -477,6 +477,9 @@ process:
     # 폴더가 없으면 LoRA 없이 기본 SD (처리는 그대로 진행)
     lora_path: models/lora/korean_v1/final
     lora_scale: 0.8
+    share_pipeline: false    # true면 기본 SD·LoRA가 파이프라인 하나를 같이 씀 (어댑터 켜고 끄기, 8GB 노트북 configs/laptop_app.yaml)
+    attention_slicing: false # 메모리 절약 (조금 느려짐)
+    vae_slicing: false
     # LoRA를 쓰는 클래스. 간판·거리 사진으로만 학습했으므로 얼굴(face) 등 목록에 없는 클래스는 use_lora가 켜져도 기본 SD.
     # 문서류 = document_classes와 같은 목록
     lora_classes: [shop_sign, transit_sign, address_sign, apt_unit, license_plate, manual_region,
@@ -545,6 +548,7 @@ ui:
   manual_cover: 0.5          # 요소 상자의 이만큼이 직접 고른 영역 안이면 예상 점수에서 처리된 것으로 봄
   display_max_side: 1400     # 화면의 그리기 판 사진 크기 (긴 변)
   drag_min_px: 6             # 이보다 적게 움직이면 클릭(유지 ↔ 처리), 많이 움직이면 영역 그리기
+  preload_sd: true           # 시작할 때 SD도 미리 올림 (false면 처음 처리할 때)
 
 # ---------------------------------------------------------------------------
 # 발표용 가림·내보내기 (src/pg/redact.py, src/pg/slides.py, scripts/export_slides.py)

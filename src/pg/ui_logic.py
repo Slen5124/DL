@@ -794,6 +794,8 @@ def run_process(sess: Session, cfg: dict[str, Any], engines, fast: bool = False,
                                                 ensure_ascii=False, indent=2), encoding="utf-8")
     if res.new_found and res.after is not None and res.after_scale:
         _next_round(sess, res, safe, cfg)
+    from pg.models import free_cuda_cache
+    free_cuda_cache()                                 # 처리 중 잡은 빈 GPU 메모리 돌려줌 (모델은 캐시 그대로)
     prog(1.0, "완료")
     return sess
 
@@ -939,7 +941,15 @@ def preload_models(cfg: dict[str, Any], log: Callable[[str], None] = print) -> N
         if e.get("engine", "lama") == "lama" else (False, "")
     if ok:
         steps.append(("LaMa", lambda: M.get_lama(e.get("model", "models/big-lama.pt"))))
-    steps.append(("SD 1.5 인페인팅", lambda: M.get_sd_inpaint((pc.get("replace", {}) or {}).get("model"))))
+    r = pc.get("replace", {}) or {}
+    if bool(_ui(cfg).get("preload_sd", True)):
+        from pg.process.ops import active_lora, sd_memory_opts
+        share = bool(r.get("share_pipeline", False))
+        # LoRA를 쓰면 같이 쓰는 파이프라인에 어댑터까지 미리 올림 (share가 아니면 기본 SD만 — LoRA 파이프라인은 처음 쓸 때)
+        steps.append(("SD 1.5 인페인팅" + (" + LoRA" if share and active_lora(cfg) else ""),
+                      lambda: M.get_sd_inpaint(r.get("model"), active_lora(cfg) if share else None,
+                                               bool(r.get("safety_checker", False)), share=share,
+                                               opts=sd_memory_opts(cfg))))
     if (cfg.get("sam", {}) or {}).get("enabled", True):
         steps.append(("SAM", lambda: M.get_sam((cfg.get("sam", {}) or {}).get("model", "facebook/sam-vit-huge"))))
     for name, fn in steps:

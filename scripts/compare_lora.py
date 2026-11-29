@@ -37,13 +37,15 @@ log = make_logger()          # main에서 --log가 있으면 파일에도
 
 def real_engine_factory(cfg):
     from pg.models import sd_inpaint
+    from pg.process.ops import sd_memory_opts
     r = cfg["process"]["replace"]
 
     def make(lora):
         return lambda image, mask, prompt, negative, seeds: sd_inpaint(
             r.get("model"), image, mask, prompt, negative, seeds, int(r.get("steps", 30)),
             float(r.get("guidance", 7.5)), lora, float(r.get("lora_scale", 1.0)),
-            safety_checker=bool(r.get("safety_checker", False)))
+            safety_checker=bool(r.get("safety_checker", False)), share=bool(r.get("share_pipeline", False)),
+            opts=sd_memory_opts(cfg))
     return make
 
 

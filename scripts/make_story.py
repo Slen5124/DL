@@ -480,6 +480,11 @@ def make_story(analysis_dir: Path, process_dir: Optional[Path], out_path: Path, 
         from pg.config import load_config
         cfg = load_config()
     inp = load_inputs(analysis_dir, process_dir)
+    if font_path == FONT_PATH:                    # 기본값이면 config process.output.font (노트북: 맑은 고딕)
+        from pg.config import project_path
+        f = ((cfg.get("process", {}) or {}).get("output", {}) or {}).get("font")
+        if f and project_path(f).exists():
+            font_path = project_path(f)
     st = Story(show_text, font_path)
     base = blur_faces(inp["work"], inp["elements"]) if blur_faces_all else inp["work"]
     from pg.redact import redact_boxes, apply_redaction, scfg

@@ -183,3 +183,37 @@ mkdir -p outputs/lora/korean_v1
 - 처리에 켜기: `configs/default.yaml`의 `switches.use_lora: true` (간판 기본이 '새로 생성'으로 바뀜, 얼굴 등 `lora_classes`에 없는 클래스는 기본 SD)
 - 끝나면 결과 백업 (5절): `outputs/lora`, 그리고 가중치 `models/lora/korean_v1`도 게이트웨이로
   (`kubectl cp p-knu/djung-gpu-shell-v1-worker-0:/workspace/yunhan/DL/models/lora ~/yunhan-backups/dl/$D-lora`)
+
+### 8-1. 노트북에서 학습한 LoRA를 파드로 옮겨 쓰기 (서버가 돌아왔을 때)
+노트북 `models\lora\laptop_v1\final` → 게이트웨이(잠깐만) → 파드 `models/lora/korean_v1/final`. 게이트웨이 사본은 확인 후 바로 지운다.
+
+1) **노트북 PowerShell** — 보내기 전 해시 기록
+```powershell
+cd C:\yunhan\DL\privacy-guard
+Get-ChildItem models\lora\laptop_v1\final                                   # pytorch_lora_weights.safetensors (약 12.8MB), FROM.txt, train_info.json
+certutil -hashfile models\lora\laptop_v1\final\pytorch_lora_weights.safetensors SHA256
+scp -P 31112 -r models\lora\laptop_v1\final djung@155.230.117.43:~/yunhan-transfer/dl/lora_laptop_v1_final
+```
+2) **게이트웨이** — 파드에 이미 `korean_v1/final`이 있는지 먼저 확인 (있으면 덮어쓰지 말고 이름을 바꿔 보관)
+```bash
+kubectl exec -n p-knu djung-gpu-shell-v1-worker-0 -- ls /workspace/yunhan/DL/models/lora/korean_v1 2>/dev/null
+# final이 있으면 (파드에서): mv models/lora/korean_v1/final models/lora/korean_v1/final_pod_$(date +%m%d)
+kubectl exec -n p-knu djung-gpu-shell-v1-worker-0 -- mkdir -p /workspace/yunhan/DL/models/lora/korean_v1
+kubectl cp ~/yunhan-transfer/dl/lora_laptop_v1_final p-knu/djung-gpu-shell-v1-worker-0:/workspace/yunhan/DL/models/lora/korean_v1/final
+```
+3) **파드** — 도착 확인 (해시가 1)과 같아야 함)
+```bash
+cd /workspace/yunhan/DL && ls models/lora/korean_v1/final && sha256sum models/lora/korean_v1/final/pytorch_lora_weights.safetensors
+```
+4) **게이트웨이** — 해시가 같으면 사본 바로 지우기 (지울 대상 확인 후)
+```bash
+ls ~/yunhan-transfer/dl/lora_laptop_v1_final && rm -r ~/yunhan-transfer/dl/lora_laptop_v1_final
+```
+5) **파드** — LoRA 켜고 사용 (`default.yaml`은 그대로, `configs/pod_lora.yaml`이 `use_lora: true`)
+```bash
+source .venv/bin/activate && export HF_HOME=$PWD/hf_cache
+python -m pg.app --config configs/pod_lora.yaml                         # 4단계 화면 (7절 접속 방법 그대로)
+python -m pg.process --analysis outputs/analyze_XXXX --config configs/pod_lora.yaml   # 3단계 처리
+```
+파드는 메모리가 넉넉하니 노트북 설정(`laptop_app.yaml`: 파이프라인 같이 쓰기·SAM ViT-B)은 쓰지 않아도 된다.
+노트북 LoRA는 장면 1,000·2,000단계 학습 (탈락률 기본 SD 58% → 13%). 파드에서 전체(3,000·4,000단계)로 다시 학습하면 8절 그대로.

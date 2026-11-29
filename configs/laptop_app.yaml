@@ -1,0 +1,19 @@
+# 노트북(RTX 4060 8GB)에서 4단계 화면을 LoRA를 켠 채로: python -m pg.app --config configs/laptop_app.yaml
+# 서버 설정(default.yaml)은 그대로. 8GB 안에 들어가게:
+#  - SD 파이프라인 하나를 기본 SD·LoRA가 같이 씀 (어댑터 켜고 끄기, share_pipeline) — 따로 두면 2벌(약 4.4GB)
+#  - SAM ViT-B (윤곽은 살리고 ViT-H 2.5GB → 0.4GB)
+#  - VAE slicing. attention slicing은 끔: 후보 3장 13.1s→9.5s, 최대 메모리는 분석 때(5.4GB)가 더 커서 차이 없음
+#    (메모리가 부족하면 attention_slicing: true)
+extends: default.yaml
+switches:
+  use_lora: true
+process:
+  replace:
+    lora_path: models/lora/laptop_v1/final
+    share_pipeline: true
+    attention_slicing: false
+    vae_slicing: true
+  output:
+    font: C:/Windows/Fonts/malgun.ttf   # 노트북에는 NanumGothic이 없음 → compare.png·발표용 그림·make_story를 한글로
+sam:
+  model: facebook/sam-vit-base

@@ -141,6 +141,12 @@ def lora_for_class(cls: str, cfg: dict[str, Any]) -> Optional[str]:
     return lora
 
 
+def sd_memory_opts(cfg: dict[str, Any]) -> dict[str, bool]:
+    """process.replace의 메모리 절약 옵션 (models._sd_memory_opts)."""
+    r = _pc(cfg, "replace")
+    return {"attention_slicing": bool(r.get("attention_slicing", False)), "vae_slicing": bool(r.get("vae_slicing", False))}
+
+
 class SdReplaceEngine:
     """SD 교체 엔진. 그냥 부르면 기본(LoRA 없음), for_class(cls)는 클래스에 맞는 엔진 (lora_for_class)."""
 
@@ -153,9 +159,12 @@ class SdReplaceEngine:
         if sd is None:
             from pg.models import sd_inpaint as sd
         r = _pc(self.cfg, "replace")
+        kw = {}
+        if self._sd is None:                     # 진짜 SD만: 파이프라인 같이 쓰기·메모리 옵션 (테스트 가짜 엔진은 예전 인자 그대로)
+            kw = {"share": bool(r.get("share_pipeline", False)), "opts": sd_memory_opts(self.cfg)}
         return sd(r.get("model"), image, mask, prompt, negative, seeds, int(r.get("steps", 30)),
                   float(r.get("guidance", 7.5)), lora, float(r.get("lora_scale", 1.0)),
-                  safety_checker=bool(r.get("safety_checker", False)))
+                  safety_checker=bool(r.get("safety_checker", False)), **kw)
 
     def __call__(self, image, mask, prompt, negative, seeds):
         return self._run(None, image, mask, prompt, negative, seeds)
