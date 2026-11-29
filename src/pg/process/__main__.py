@@ -104,11 +104,13 @@ def draw_compare(before: np.ndarray, after: np.ndarray, scores_before: dict, sco
                  cfg: dict[str, Any], out_path: Path, scores_known: Optional[dict] = None,
                  new_found: Optional[list[dict]] = None, tiers: Optional[dict[str, int]] = None,
                  records: Optional[list[dict]] = None, names: Optional[dict[int, str]] = None,
-                 redact: Optional[list[dict]] = None) -> None:
+                 redact: Optional[list[dict]] = None, explain_before: Optional[dict] = None,
+                 explain_after: Optional[dict] = None) -> None:
     """위: 처리 전 | 처리 후(바뀐 곳 테두리·번호, 새로 발견은 하늘색 점선) / 아래: 바뀐 곳 확대(전|후) 줄.
     제목에 점수, 등급별 개수, 새로 발견 제외 점수. names: 직접 고른 영역 이름 (id → '직접 1').
     redact: 발표용 가림 상자 (처리 전 사진 좌표, pg.redact.redact_boxes를 원본 배율로). 처리 전 그림에만 —
-    위쪽 처리 전 사진과 확대 그림의 처리 전 칸. 처리 후 사진은 그대로."""
+    위쪽 처리 전 사진과 확대 그림의 처리 전 칸. 처리 후 사진은 그대로.
+    explain_before/after(pg.explain): 맨 위 띠에 '위치: 반경 약 30m (건물 수준) · 신원: 3단계 특정 가능' 두 줄."""
     from pg.process.compare import changed_regions, compare_sheet
     if redact:
         from pg.redact import apply_redaction
@@ -143,7 +145,41 @@ def draw_compare(before: np.ndarray, after: np.ndarray, scores_before: dict, sco
     for n in new_found:
         x1, y1, x2, y2 = n["bbox"]
         _dashed(d, [half + x1 * f, head + y1 * f, half + x2 * f, head + y2 * f], NEW_COLOR, max(2, width // 400))
+    sheet = add_explain_strip(sheet, explain_before, explain_after, font, korean)
     sheet.save(out_path)
+
+
+def change_line(before, after, label="처리 후"):
+    from pg.explain import change_line as _cl
+    return _cl(before, after, label)
+
+
+def explain_strip_lines(explain_before: Optional[dict], explain_after: Optional[dict]) -> list[str]:
+    from pg.explain import summary_line
+    out = []
+    if explain_before:
+        out.append("처리 전  " + summary_line(explain_before))
+    if explain_after:
+        out.append("처리 후  " + summary_line(explain_after))
+    return out
+
+
+def add_explain_strip(sheet: Image.Image, explain_before: Optional[dict], explain_after: Optional[dict], font,
+                      korean: bool) -> Image.Image:
+    """그림 맨 위에 설명 띠 (한글 글꼴이 없으면 붙이지 않음 — 네모 글자 방지)."""
+    lines = explain_strip_lines(explain_before, explain_after) if korean else []
+    if not lines:
+        return sheet
+    size = getattr(font, "size", 20)
+    lh = int(size * 1.5)
+    out = Image.new("RGB", (sheet.width, lh * len(lines) + 12), (245, 245, 245))
+    d = ImageDraw.Draw(out)
+    for i, t in enumerate(lines):
+        d.text((10, 6 + i * lh), t, fill=(30, 30, 30), font=font)
+    full = Image.new("RGB", (sheet.width, out.height + sheet.height), (255, 255, 255))
+    full.paste(out, (0, 0))
+    full.paste(sheet, (0, out.height))
+    return full
 
 
 def compare_redaction(elements: list[Element], scale: float, cfg: dict[str, Any]) -> Optional[list[dict]]:
@@ -179,7 +215,8 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
         tiers = tier_counts(ph.elements, cfg)
         draw_compare(ph.original, res.image, ph.scores_before, after, cfg, out_dir / "compare.png",
                      scores_known=res.after_known, new_found=res.new_found, tiers=tiers, records=res.records,
-                     redact=compare_redaction(ph.elements, ph.scale, cfg))
+                     redact=compare_redaction(ph.elements, ph.scale, cfg), explain_before=res.explain_before,
+                     explain_after=res.explain_after)
 
         counts: dict[str, int] = {}
         for r in res.records:
@@ -192,7 +229,9 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
                        fallbacks=sum(1 for r in res.records if r["applied"] != r["action"]),
                        residual=sum(1 for r in res.records if r["residual"]),
                        tiers=tiers, new_found=len(res.new_found), after_known=res.after_known,
-                       blur_fallback=bf["count"], processed=bf["processed"], flat_rejected=n_flat)
+                       blur_fallback=bf["count"], processed=bf["processed"], flat_rejected=n_flat,
+                       explain_change=change_line(res.explain_before, res.explain_after or res.explain_expected,
+                                                  "처리 후" if res.explain_after else "예상"))
         report = {
             "image_id": ph.name, "source_dir": str(photo_dir), "scale": ph.scale,
             "blur_fallback": bf,                    # 품질 지표: 재시도가 다 실패해 블러로 대체된 요소 (단계별 사유 path)
@@ -209,6 +248,9 @@ def process_photo(photo_dir: Path, out_dir: Path, cfg: dict[str, Any], engines: 
             "new_found": res.new_found,
             "reanalysis_rounds": res.rounds,
             "after_reasons": ({ax: s.top_reasons for ax, s in res.after.scores.items()} if res.after else None),
+            # 사람이 읽는 설명 (pg.explain): 처리 전 / 예상(처리한 요소를 뺌) / 처리 후(재분석) / 새로 발견 제외
+            "explain": {"before": res.explain_before, "expected": res.explain_expected, "after": res.explain_after,
+                        "after_known": res.explain_after_known},
         }
     except Exception as ex:
         summary["errors"].append(" ".join(f"{type(ex).__name__}: {ex}".split())[:300])
@@ -251,6 +293,8 @@ def log_line(s: dict[str, Any]) -> str:
     t = s.get("tiers") or {}
     tiers = f"확정 {t.get('confirmed', 0)} 추정 {t.get('inferred', 0)} 약함 {t.get('weak', 0)} | " if t else ""
     err = "; ".join(s["errors"]) if s["errors"] else "-"
+    if s.get("explain_change"):
+        sc += f" | {s['explain_change']}"
     bf = f"★블러 대체 {s.get('blur_fallback', 0)}/{s.get('processed', 0)}"
     if s.get("flat_rejected"):
         bf += f" | 단색 후보 탈락 {s['flat_rejected']}"

@@ -362,6 +362,11 @@ class ProcessResult:
     new_found: list[dict] = field(default_factory=list)       # 재분석에서 새로 발견 (기록만)
     after_known: Optional[dict[str, float]] = None             # 새로 발견을 뺀 처리 후 점수
     after_scale: Optional[float] = None                         # 재분석 작업 사본 비율 (after 좌표 기준, 4단계 이어서 처리용)
+    # 사람이 읽는 설명 (pg.explain): 처리 전 / 예상(처리한 요소를 뺌) / 실제 처리 후(재분석) / 처리 후 새로 발견 제외
+    explain_before: Optional[dict] = None
+    explain_expected: Optional[dict] = None
+    explain_after: Optional[dict] = None
+    explain_after_known: Optional[dict] = None
 
 
 def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int, str], scale: float,
@@ -440,10 +445,15 @@ def run_with_qa(original: np.ndarray, elements: list[Element], actions: dict[int
                     st.residual = True
 
     res = ProcessResult(img, [st.record() for st in states], rounds, after)
+    from pg.explain import explain_excluding
+    res.explain_before = explain_excluding(elements, cfg, set())
+    res.explain_expected = explain_excluding(elements, cfg, {st.e.id for st in states})
     if after is not None:
         from pg.score import scores_excluding
         boxes = {st.e.id: st.box for st in states if st.box is not None}
         res.after_scale = last_scale[0]
         res.new_found = find_new(after.elements, last_scale[0], boxes, elements, scale, cfg)
         res.after_known = scores_excluding(after.elements, cfg, {n["id"] for n in res.new_found})
+        res.explain_after = after.explain or explain_excluding(after.elements, cfg, set())
+        res.explain_after_known = explain_excluding(after.elements, cfg, {n["id"] for n in res.new_found})
     return res

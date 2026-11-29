@@ -570,6 +570,63 @@ slides:
 # 5단계 한국 간판 LoRA (src/pg/lora/, scripts/gist_download.py · lora_prep.py · lora_train.py · compare_lora.py)
 # 데이터: GIST-Signboard (K-STR-Bench, CC BY 4.0). 우리 사진(raw/)은 학습에 쓰지 않음 (비교 그림에만)
 # ---------------------------------------------------------------------------
+# 사람이 바로 이해하는 위험 설명 (src/pg/explain.py). 점수(info_weights)는 그대로, 그 위에 반경·특정 단계를 얹음.
+explain:
+  location:
+    # 단서 하나로 좁혀지는 반경 (m). 키 = explain.clue_kind
+    radius_m:
+      address: 20          # 정확한 주소 (도로명 + 번호) → 건물
+      bizno: 50            # 사업자번호 → 가게
+      shop_phone: 100      # 가게 유선번호 (지역번호 없는 가게 번호 포함)
+      shop_name: 300       # 지역에 하나뿐인 상호 (간판·영수증·약국)
+      station: 500         # 정류장·역 이름
+      en_name: 500         # 영어 건물·상호 이름 (weak_clue)
+      road: 1000           # 도로명만 (번호 없음, 주소판에서 읽은 글자)
+      dong: 1500           # 동 이름
+      window: 2000         # 창밖 풍경
+      affiliation: 3000    # 소속 (사원증·명함)
+      chain: 20000         # 체인점 상호 → 도시 수준
+      # unit(동·호수만)·차량 번호판은 혼자서는 반경 없음
+    home_m: 10             # 동·호수 + 정확한 주소 → 집
+    combine_factor: 0.6    # 서로 다른 종류의 단서가 하나 더 있을 때마다 반경 × 0.6
+    combine_max_m: 3000    # 이 반경 이하 단서만 좁히는 데 씀 (체인점 등 넓은 단서는 안 셈)
+    max_extra: 3           # 최대 3개까지
+    floor_m: 20            # 조합으로 좁혀도 이 아래로는 안 내려감 (집 규칙만 예외)
+    levels: [[home, 10], [building, 30], [block, 150], [neighborhood, 700], [district, 3000], [city, null]]
+    level_names: {home: 집, building: 건물, block: 블록, neighborhood: 동네, district: 구, city: 도시, unknown: 알 수 없음}
+    kind_labels: {address: 정확한 주소, bizno: 사업자번호, shop_phone: 가게 전화, shop_name: 상호, station: 정류장·역 이름,
+                  en_name: 영어 건물·상호 이름, road: 도로명, dong: 동 이름, window: 창밖 풍경, affiliation: 소속,
+                  chain: 체인점 상호, home: 동·호수 + 주소, unit: 동·호수}
+  chains: [GS25, CU, 세븐일레븐, 7-ELEVEN, 이마트24, emart24, 미니스톱, 스타벅스, STARBUCKS, 이디야, EDIYA, 투썸, 메가커피,
+           MEGA, 컴포즈, 빽다방, 파리바게뜨, PARIS, 뚜레쥬르, 올리브영, OLIVEYOUNG, 다이소, DAISO, 맥도날드, McDonald,
+           롯데리아, 버거킹, 맘스터치, KFC, 서브웨이, SUBWAY, BBQ, BHC, 교촌, 이니스프리, 아리따움, 홈플러스, 이마트, 롯데마트,
+           국민은행, KB, 신한, 우리은행, 하나은행, 농협, NH, 기업은행, IBK]
+  identity:
+    level_names: {0: 없음, 1: 외모만, 2: 검색 가능, 3: 특정 가능, 4: 도용 위험}
+    single:                # 항목 하나로 정해지는 단계
+      1: [face, phone_partial]
+      2: [name, affiliation, booking_ref, vehicle_plate, phone_full, card_masked]
+      4: [critical_id]
+    combos:                # 조합 (all의 각 묶음이 하나 이상 있을 때)
+      - {name: name_combo, level: 3, all: [[name_combo]]}                              # 이름 + 연락처·소속
+      - {name: name_address, level: 3, all: [[name], [exact_address, unit_number]]}    # 송장 이름 + 주소
+      - {name: face_name, level: 3, all: [[face], [name]]}
+    type_labels: {face: 얼굴, phone_partial: 일부 전화번호, name: 이름, affiliation: 소속, booking_ref: 예약번호,
+                  vehicle_plate: 차량 번호판, phone_full: 전화번호, card_masked: 가려진 카드번호, critical_id: 주민·카드번호·신분증,
+                  name_combo: 이름 + 연락처·소속, name_address: 이름 + 주소, face_name: 얼굴 + 이름}
+
+# 사람 평가 검증·보정 (src/pg/human_eval.py, scripts/human_eval.py). 결과는 config 후보로만 출력.
+human_eval:
+  low_read: {unread_ratio: 0.6, min_chars: 6}   # 못 읽은 줄 비율 ≥ 0.6, 또는 못 읽은 줄이 있고 읽힌 글자 < 6 → '글자 거의 못 읽음'
+  mismatch_gap: 0.4        # 순위 백분위 차이가 이 이상이면 '크게 어긋난 사진'
+  calibrate:               # 조정할 값 (사진이 적으니 적게)
+    location_weights: [neighborhood_clue, weak_clue, affiliation]
+    location_radius: [shop_name]
+    identity_weights: [face, name]
+  grid: [0.5, 0.75, 1.0, 1.25, 1.5]   # 배수 후보
+  min_gain: 0.02           # 상관이 이만큼 이상 좋아질 때만 값을 바꿈 (과적합 방지)
+  cv_folds: 5
+
 lora:
   name: korean_v1
   data:

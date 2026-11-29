@@ -338,6 +338,15 @@ def p4_scores(st: Story, inp: dict, body_h: int, cfg: dict) -> Image.Image:
             st.text(d, (36, y), f"· {kind}{extra}  p={r.get('p', 0):.2f}  ({src})", size=16, fill=(60, 60, 60))
             y += 24
         y += 18
+    ex = a.get("explain") or {}
+    if ex and st.korean:                       # 사람이 읽는 설명 (pg.explain): 반경·특정 단계 + 이유(정보 종류만)
+        from pg.explain import reason_lines, summary_line
+        st.text(d, (20, y), summary_line(ex), size=18, fill=(20, 20, 120))
+        y += 28
+        for line in reason_lines(ex)[:4]:
+            st.text(d, (36, y), "· " + line, size=14, fill=(60, 60, 60))
+            y += 20
+        y += 12
     st.text(d, (20, y), st.t(("요소별 기여도 (위치 / 신원)", "Contribution per element (location / identity)")), size=18)
     y += 30
     els = sorted(a.get("elements", []), key=lambda e: -max((e.get("contribution") or {}).values() or [0]))
@@ -435,6 +444,12 @@ def p6_result(st: Story, inp: dict, body_h: int, blur_all: bool) -> Image.Image:
         after_id = f"{a['identity']:.1f}" if a else "?"
         st.text(d, (16, y), f"{st.t(('위치', 'Location'))} {b.get('location', 0):.1f} {st.arrow} {after_loc}    "
                             f"{st.t(('신원', 'Identity'))} {b.get('identity', 0):.1f} {st.arrow} {after_id}", size=22)
+    ex = rep.get("explain") or {}
+    if ex.get("before") and (ex.get("after") or ex.get("expected")) and st.korean:
+        from pg.explain import change_line
+        line = (change_line(ex["before"], ex["after"]) if ex.get("after")
+                else change_line(ex["before"], ex["expected"], "예상"))
+        st.text(d, (16, y + 58), line, size=16, fill=(20, 20, 120))
     n_new = len(rep.get("new_found", []) or [])
     k = (rep.get("scores", {}) or {}).get("after_known") or {}
     if n_new:

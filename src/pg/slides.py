@@ -66,7 +66,9 @@ def pair_source(analysis_dir: Path, process_dir: Path) -> dict[str, Any]:
     return {"analysis_dir": analysis_dir, "process_dir": process_dir, "analysis": a,
             "before_path": _original_of(analysis_dir), "after_path": process_dir / "safe.jpg",
             "records": rep.get("elements", []) or [], "names": {},
-            "before_scores": sc.get("before"), "after_scores": sc.get("after")}
+            "before_scores": sc.get("before"), "after_scores": sc.get("after"),
+            "explain_before": (rep.get("explain") or {}).get("before") or a.get("explain") or None,
+            "explain_after": (rep.get("explain") or {}).get("after")}
 
 
 def session_source(session_dir: Path) -> dict[str, Any]:
@@ -90,7 +92,9 @@ def session_source(session_dir: Path) -> dict[str, Any]:
     return {"analysis_dir": photo, "process_dir": rounds[0], "analysis": a,
             "before_path": _original_of(photo), "after_path": rounds[-1] / "safe.jpg",
             "records": records, "names": names, "before_scores": before,
-            "after_scores": last.get("after")}
+            "after_scores": last.get("after"),
+            "explain_before": (first.get("explain") or {}).get("before") or a.get("explain") or None,
+            "explain_after": (last.get("explain") or {}).get("after")}
 
 
 # ---------------- 그림 ----------------
@@ -183,7 +187,11 @@ def export_photo(src: dict[str, Any], out_dir: Path, stem: str, cfg: dict[str, A
     titles = (_title(korean, "처리 전", "BEFORE", src.get("before_scores")),
               _title(korean, "처리 후", "AFTER", src.get("after_scores")))
     p = out_dir / f"{stem}_side.png"
-    side_by_side(before_r, Image.fromarray(after), titles, cfg).save(p)
+    side = side_by_side(before_r, Image.fromarray(after), titles, cfg)
+    from pg.process.__main__ import add_explain_strip     # 맨 위 '위치: 반경 … · 신원: …단계' (한글 글꼴 있을 때)
+    side = add_explain_strip(side, src.get("explain_before"), src.get("explain_after"),
+                             _font(cfg, max(18, 2000 // 60))[0], korean)
+    side.save(p)
     files.append(p)
     regions = changed_regions(src.get("records", []), src.get("names") or {})
     z = zoom_sheet(np.asarray(before_r), after, regions, cfg, korean)

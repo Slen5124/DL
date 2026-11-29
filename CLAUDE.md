@@ -167,6 +167,16 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
     발표용 outputs/lora/compare_laptop/1129_1117/showcase.jpg. 아직 switches.use_lora false (켜는 건 사용자 결정)
   - 비교는 모델마다 models.release_sd_inpaint()로 파이프라인을 내린다 (LoRA 경로마다 파이프라인이 따로 캐시돼
     8GB에서 4번째 모델부터 넘쳐 5시간 걸렸음). compare_lora `--steps`, `--no-base`, `--showcase N`
+- 위험 설명·사람 평가 (docs/human_eval.md): 점수는 그대로, 위에 설명을 얹음
+  - src/pg/explain.py (config `explain:`): 위치 반경(단서별 반경, 가장 좁은 단서 × 0.6^다른 종류 수, 하한 20m, 동·호수+주소=집)
+    → 단계 집·건물·블록·동네·구·도시·알 수 없음 / 신원 0~4단계 (외모만·검색 가능·특정 가능·도용 위험). 확정만 / 추정 포함.
+    Analysis.explain(새 필드, 예전 파일은 빈 dict) → analysis.json·report.json(before·expected·after)·compare.png 띠·
+    make_story·4단계 게이지 아래·발표용 내보내기. 이유는 정보 종류만
+  - 사람 평가: `python -m pg.app --rate <사진폴더> --set <세트> --rater <이름>` (pg.rate, 점수 안 보여줌) →
+    outputs/sets/<세트>/ratings/. 분석 `scripts/analyze_set.py`(세트 폴더 analysis/), 검증·보정 `scripts/human_eval.py`
+    (Spearman 전체/글자 못 읽은 사진 제외, 평가자 일치도, 어긋난 사진, 6개 값 보정 + 5겹 교차 검증, config 후보만, 산점도)
+  - 예비 평가 세트 prelim52(예전 첫 테스트 52장, 견본·외국 사진 많음) → 본 평가는 v2 104장으로
+  - 노트북 분석: configs/laptop_analyze.yaml (SAM 끔), 가중치 `download_models.py --only-analyze` (G-DINO·CLIP 1.2GB)
 - 이후: 6단계 증류, 7단계 평가
 
 ## 자주 쓰는 명령
@@ -190,5 +200,8 @@ python scripts/prep_gallery.py --raw raw --clean clean --meta meta
 python scripts/gist_download.py                       # 5단계 GIST 받기 (파드, nohup, docs/server.md 8절)
 python scripts/lora_prep.py --limit 20                # 5단계 학습 데이터 빠른 확인 (전체는 --limit 없이)
 python scripts/lora_train.py                          # 5단계 LoRA 학습 (파드, nohup)
-python scripts/compare_lora.py --metric               # 5단계 기본 SD vs LoRA 탈락률 표 (+ --region 사진폴더:id)
+python scripts/compare_lora.py --metric               # 5단계 기본 SD vs LoRA 탈락률 표 (+ --region 사진폴더:id | 사진.jpg:box=…)
+python scripts/analyze_set.py --photos 사진폴더 --set 세트   # 사람 평가용 세트 분석 (outputs/sets/<세트>/analysis)
+python -m pg.app --rate 사진폴더 --set 세트 --rater 이름     # 사람 평가 모드 (점수 안 보여줌)
+python scripts/human_eval.py --set 세트                       # 우리 점수 vs 사람 평가 상관·보정 후보·산점도
 ```

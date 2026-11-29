@@ -133,3 +133,20 @@ def test_showcase_sheet_layout(cfg):
     assert sh.height > 2 * 100
     px = np.asarray(sh)
     assert (px[sh.height - 50, 150] == 120).all()                      # 2번째 줄 첫 묶음 기본 SD 칸
+
+
+def test_photo_region_from_plain_image_file(cfg, tmp_path):
+    """2단계 분석 없는 사진 파일 + 상자 → 회전 반영 좌표 마스크, 요소·가림 없음."""
+    p = tmp_path / "a.jpg"
+    Image.fromarray(np.full((60, 100, 3), 90, np.uint8)).save(p)
+    d, eid, box = C.parse_region_spec(f"{p}:box=10,20,50,40")
+    assert d == p and eid is None and box == [10, 20, 50, 40]
+    pr = C.load_photo_region(d, None, box, cfg, "shop_sign")
+    assert pr.img.shape == (60, 100, 3) and pr.mask.sum() == 40 * 20 and pr.cls == "shop_sign"
+    assert pr.elements == [] and pr.base_dir is None
+    with pytest.raises(ValueError):
+        C.load_photo_region(p, 3, None, cfg)
+    models = [("base SD", None), ("LoRA 2000", "/x")]
+    r = C.compare_photo(pr, models, lambda l: gen((30, 200, 30)), cfg, seed=1, release=lambda: None)
+    assert r["lora_used"] and r["side"].width > 0
+    assert (r["outputs"]["base SD"][0, 0] == 90).all()                 # 마스크 밖 그대로

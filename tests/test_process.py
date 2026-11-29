@@ -321,6 +321,12 @@ def test_cli_run_outputs(tmp_path):
     assert res[0]["counts"] == {"erase": 1} and res[0]["blur_fallback"] == 0
     rep = json.loads((out / "p1" / "report.json").read_text(encoding="utf-8"))
     assert rep["blur_fallback"]["count"] == 0 and rep["blur_fallback"]["processed"] == 1
+    # 사람이 읽는 설명: 처리 전·예상·처리 후(재분석)·새로 발견 제외, run_log에 바뀐 단계
+    ex = rep["explain"]
+    assert set(ex) == {"before", "expected", "after", "after_known"}
+    assert ex["after"]["location"]["confirmed"]["level"] == "unknown"
+    assert ex["expected"]["identity"]["confirmed"]["level"] <= ex["before"]["identity"]["confirmed"]["level"]
+    assert "신원 " in lines[1] and "단계" in lines[1]
 
 
 def test_cli_guards(tmp_path):

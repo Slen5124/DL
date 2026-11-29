@@ -208,7 +208,8 @@ class PhotoRegion:
 
 
 def parse_region_spec(spec: str) -> tuple[Path, Optional[int], Optional[list[float]]]:
-    """'사진폴더:3' (요소 id) 또는 '사진폴더:box=x0,y0,x1,y1' (원본 좌표)."""
+    """'사진폴더:3' (요소 id) 또는 '사진폴더:box=x0,y0,x1,y1' (원본 좌표) 또는 '사진파일.jpg:box=…'
+    (2단계 분석 없이, 회전 반영 좌표). 'D:/…' 같은 드라이브 콜론은 마지막 콜론만 나누므로 괜찮다."""
     head, _, tail = spec.rpartition(":")
     if not head or not tail:
         raise ValueError(f"영역 지정 형식: 사진폴더:요소id 또는 사진폴더:box=x0,y0,x1,y1 (받은 값 {spec!r})")
@@ -227,6 +228,17 @@ def load_photo_region(analysis_dir: Path, element_id: Optional[int], box: Option
     from pg.segment import resolve_masks
     from pg.slides import _original_of
     analysis_dir = Path(analysis_dir)
+    if analysis_dir.is_file():                   # 2단계 분석 없는 사진 파일 + 원본 좌표 상자 (읽기만)
+        if box is None:
+            raise ValueError(f"사진 파일은 box=x0,y0,x1,y1 로만 지정: {analysis_dir}")
+        from PIL import ImageOps
+        with Image.open(analysis_dir) as im:
+            img = np.asarray(ImageOps.exif_transpose(im).convert("RGB"))
+        H, W = img.shape[:2]
+        x0, y0, x1, y1 = [int(round(v)) for v in box]
+        m = np.zeros((H, W), bool)
+        m[max(0, y0):min(H, y1), max(0, x0):min(W, x1)] = True
+        return PhotoRegion(f"{analysis_dir.stem}_box", img, m, cls or "manual_region", [], 1.0, None)
     a = json.loads((analysis_dir / "analysis.json").read_text(encoding="utf-8"))
     els = [Element.from_dict(e) for e in a.get("elements", [])]
     resolve_masks(els, analysis_dir)
@@ -286,7 +298,6 @@ def zoom_box(mask: np.ndarray, context: float = 0.6) -> Box:
 def panel_row(images: Sequence[np.ndarray], titles: Sequence[str], zb: Box, cfg: dict[str, Any],
               height: int = 360) -> Image.Image:
     """같은 확대 영역(zb)을 잘라 제목과 함께 가로로."""
-    from pg.redact import _font
     x0, y0, x1, y1 = zb
     tiles = []
     for im in images:
@@ -297,7 +308,7 @@ def panel_row(images: Sequence[np.ndarray], titles: Sequence[str], zb: Box, cfg:
     W = sum(t.width for t in tiles) + gap * (len(tiles) - 1)
     sheet = Image.new("RGB", (W, head + height), (255, 255, 255))
     d = ImageDraw.Draw(sheet)
-    font, _ = _font(cfg, 20)
+    font, _ = _sheet_font(cfg, 20)             # 한글 제목 (config 글꼴 → 맑은 고딕)
     x = 0
     for t, title in zip(tiles, titles):
         sheet.paste(t, (x, head))

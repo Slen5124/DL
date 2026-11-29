@@ -169,7 +169,9 @@ def analyze(elements: list[Element], cfg: dict[str, Any], image_id: str = "", sc
         e.needs_review = e.id in review
         e.action = default_action(e, cfg, scale, image_size)
 
-    return Analysis(image_id=image_id, elements=elements, info_items=items, scores=scores, review=review)
+    from pg.explain import explain
+    return Analysis(image_id=image_id, elements=elements, info_items=items, scores=scores, review=review,
+                    explain=explain(items, elements, cfg))
 
 
 def rescore(elements: list[Element], cfg: dict[str, Any]) -> dict[str, float]:

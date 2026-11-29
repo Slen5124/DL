@@ -388,16 +388,42 @@ def set_action(sess: Session, eid: int, action: str) -> bool:
     return True
 
 
-def expected_scores(sess: Session, cfg: dict[str, Any]) -> dict[str, float]:
-    """지금 선택대로 처리했을 때 예상 점수 (keep이 아닌 요소, 직접 고른 영역에 절반 이상 덮인 요소는 지워진 것으로 봄)."""
-    from pg.score import rescore
+def _expected_elements(sess: Session, cfg: dict[str, Any]) -> list[Element]:
     covered = manual_cover(sess, cfg)
     els = copy.deepcopy(sess.elements)
     for e in els:
         e.action = sess.actions.get(e.id, "keep")
         if e.id in covered and e.action == "keep":
             e.action = "manual"
-    return rescore(els, cfg)
+    return els
+
+
+def expected_scores(sess: Session, cfg: dict[str, Any]) -> dict[str, float]:
+    """지금 선택대로 처리했을 때 예상 점수 (keep이 아닌 요소, 직접 고른 영역에 절반 이상 덮인 요소는 지워진 것으로 봄)."""
+    from pg.score import rescore
+    return rescore(_expected_elements(sess, cfg), cfg)
+
+
+def explain_now(sess: Session, cfg: dict[str, Any]) -> dict[str, Any]:
+    """지금 round 처리 전 설명 (pg.explain: 위치 반경·단계, 신원 특정 단계)."""
+    from pg.explain import explain_excluding
+    return explain_excluding(sess.elements, cfg, set())
+
+
+def expected_explain(sess: Session, cfg: dict[str, Any]) -> dict[str, Any]:
+    """지금 선택대로 처리했을 때 예상 설명 (expected_scores와 같은 규칙)."""
+    from pg.explain import explain_after_actions
+    return explain_after_actions(_expected_elements(sess, cfg), cfg)
+
+
+def explain_html(now: dict[str, Any], expected: Optional[dict[str, Any]]) -> str:
+    """게이지 아래 한 줄씩: '지금 위치: 반경 약 30m (건물 수준) · 신원: 3단계 특정 가능' / '예상 …'."""
+    from html import escape
+    from pg.explain import summary_line
+    rows = [("지금", summary_line(now))]
+    if expected is not None and summary_line(expected) != rows[0][1]:
+        rows.append(("예상", summary_line(expected)))
+    return "".join(f'<div style="font-size:14px;margin:2px 0"><b>{k}</b> {escape(v)}</div>' for k, v in rows if v)
 
 
 def save_actions(sess: Session) -> Path:
@@ -541,6 +567,13 @@ def result_lines(sess: Session, show_text: bool = False) -> list[str]:
             out.append(f"새로 발견 {len(r['new_found'])}개를 빼면 위치 {k['location']:.1f} / 신원 {k['identity']:.1f}")
     else:
         out.append(f"처리 전 위치 {b['location']:.1f} / 신원 {b['identity']:.1f} → 재분석 생략(빠른 처리)")
+    ex = r.get("explain") or {}
+    if ex.get("before"):
+        from pg.explain import change_line
+        line = (change_line(ex["before"], ex["after"]) if ex.get("after")
+                else change_line(ex["before"], ex.get("expected"), "예상"))
+        if line:
+            out.append(line)
     names = r.get("names", {})
     bf = r.get("blur_fallback") or {}
     if bf.get("count"):
@@ -742,14 +775,17 @@ def run_process(sess: Session, cfg: dict[str, Any], engines, fast: bool = False,
     from pg.process.__main__ import compare_redaction
     draw_compare(original, res.image, before, after, cfg, out / "compare.png", scores_known=res.after_known,
                  new_found=res.new_found, tiers=tier_counts(sess.elements, cfg), records=res.records, names=names,
-                 redact=compare_redaction(sess.elements, sess.scale, cfg))   # compare.png 처리 전 칸만 (화면 슬라이더는 그대로)
+                 redact=compare_redaction(sess.elements, sess.scale, cfg), explain_before=res.explain_before,
+                 explain_after=res.explain_after)   # compare.png 처리 전 칸만 (화면 슬라이더는 그대로)
     slider, zooms = change_views(original, res.image, res.records, names, out,
                                  int(_ui(cfg).get("display_max_side", 1400)))
     from pg.process.core import blur_fallback_summary, flat_rejected_count
     sess.last = {"round": sess.round, "safe": safe, "compare": out / "compare.png", "before": before, "after": after,
                  "blur_fallback": blur_fallback_summary(res.records), "flat_rejected": flat_rejected_count(res.records),
                  "after_known": res.after_known, "new_found": res.new_found, "records": res.records, "names": names,
-                 "slider": slider, "zooms": zooms}
+                 "slider": slider, "zooms": zooms,
+                 "explain": {"before": res.explain_before, "expected": res.explain_expected, "after": res.explain_after,
+                             "after_known": res.explain_after_known}}
     keep = ("safe", "compare", "slider", "zooms")
     (out / "report.json").write_text(json.dumps({**{k: v for k, v in sess.last.items() if k not in keep},
                                                  "names": {str(k): v for k, v in names.items()},

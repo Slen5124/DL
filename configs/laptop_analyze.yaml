@@ -1,0 +1,5 @@
+# 노트북(RTX 4060 8GB)에서 2단계 분석(점수·반경·특정 단계)만: SAM 끔 (점수 계산에는 윤곽이 필요 없음).
+# 서버 설정(default.yaml)은 그대로. 사용: scripts/analyze_set.py --config configs/laptop_analyze.yaml
+extends: default.yaml
+sam:
+  enabled: false

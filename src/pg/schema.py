@@ -116,6 +116,8 @@ class Analysis:
     info_items: list[InfoItem]
     scores: dict[str, AxisScore]
     review: list[int] = field(default_factory=list)    # 확인 필요 요소 id
+    # 사람이 읽는 설명 (pg.explain): 위치 반경·단계, 신원 특정 단계 (확정만 / 추정 포함). 예전 파일은 빈 dict
+    explain: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +126,7 @@ class Analysis:
             "info_items": [asdict(i) for i in self.info_items],
             "scores": {k: asdict(v) for k, v in self.scores.items()},
             "review": self.review,
+            "explain": self.explain,
         }
 
     def save(self, path: str | Path) -> None:

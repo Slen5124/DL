@@ -3,6 +3,7 @@
     python -m pg.app                    # 모델을 미리 불러온 뒤 http://127.0.0.1:7860
     python -m pg.app --no-preload       # 빠르게 띄우기 (첫 분석·처리 때 모델 로드)
     python -m pg.app --label raw/eval --labeler 이름   # 정답 표시 모드 (모델 없음, 정답은 raw/labels/, pg.label)
+    python -m pg.app --rate 사진폴더 --rater 이름 --set 세트   # 사람 평가 모드 (pg.rate, 결과 outputs/sets/<세트>/ratings/)
 
 - 127.0.0.1에만 연다. 공개 링크(share)는 쓰지 않는다 (코드에 고정, 옵션 없음, GRADIO_SHARE 무시).
 - 올린 사진·결과는 outputs/ui_sessions/<시각>/ 에만, gradio 임시 파일은 outputs/ui_sessions/_gradio_tmp 에만.
@@ -18,6 +19,7 @@ from pg.ui_logic import SESSION_ROOT, setup_env
 setup_env()                                # gradio import 전에: 임시 폴더·사용 통계 끄기·공개 링크 환경변수 무시
 
 import argparse  # noqa: E402
+from pathlib import Path  # noqa: E402
 from typing import Any, Optional  # noqa: E402
 
 import gradio as gr  # noqa: E402
@@ -103,8 +105,9 @@ def _scores_html(sess: Optional[L.Session], cfg: dict[str, Any]) -> str:
         return ""
     bands = cfg.get("bands", {}) or {}
     exp = L.expected_scores(sess, cfg)
-    return "".join(L.gauge_html(ko, float((sess.scores.get(ax) or {}).get("score", 0.0)), exp.get(ax), bands)
-                   for ax, ko in (("location", "위치 노출"), ("identity", "신원 노출")))
+    gauges = "".join(L.gauge_html(ko, float((sess.scores.get(ax) or {}).get("score", 0.0)), exp.get(ax), bands)
+                     for ax, ko in (("location", "위치 노출"), ("identity", "신원 노출")))
+    return gauges + L.explain_html(L.explain_now(sess, cfg), L.expected_explain(sess, cfg))
 
 
 def _reasons_md(sess: Optional[L.Session], show: bool) -> str:
@@ -503,6 +506,69 @@ def build_label_ui(cfg: dict[str, Any], folder, labeler: str) -> gr.Blocks:
     return demo
 
 
+def build_rate_ui(cfg: dict[str, Any], folder, rater: str, set_name: Optional[str] = None) -> gr.Blocks:
+    """사람 평가 모드 (pg.rate): 사진 하나씩 → 위치 위험 1~5 · 좁혀지는 범위 · 신원 위험 1~5. 우리 점수는 안 보여줌."""
+    from pg import rate as RT
+    side = int((cfg.get("ui", {}) or {}).get("display_max_side", 1400))
+
+    def new_state():
+        return RT.start(folder, rater, set_name, side)
+
+    first = new_state()
+    loc_choices = [(v, k) for k, v in RT.LOCATION_SCALE.items()]
+    id_choices = [(v, k) for k, v in RT.IDENTITY_SCALE.items()]
+    range_choices = [(ko, k) for k, ko in RT.RANGES]
+    with gr.Blocks(title="privacy-guard 사람 평가") as demo:
+        st = gr.State(new_state)
+        gr.Markdown("### 사람 평가 모드 · 이 사진을 SNS에 올리면 얼마나 위험할지 느낌대로 골라 주세요  \n"
+                    "고를 때·넘길 때마다 자동 저장. 저장: "
+                    f"`{RT.ratings_path(first.set_name, first.rater)}` (사진은 읽기만, 복사하지 않음)")
+        head = gr.Markdown(RT.header(first))
+        with gr.Row():
+            prev_btn = gr.Button("◀ 이전", size="sm")
+            next_btn = gr.Button("다음 ▶", size="sm", variant="primary")
+            todo_btn = gr.Button("안 한 사진으로 ▶▶", size="sm")
+            jump = gr.Dropdown(choices=RT.choices(first), value=first.idx, label="사진 목록 (✓ = 완료)", scale=3)
+        with gr.Row():
+            with gr.Column(scale=3):
+                photo = gr.Image(value=RT.display(first), type="pil", interactive=False, show_label=False, height=720)
+            with gr.Column(scale=2):
+                loc = gr.Radio(choices=loc_choices, label="위치 위험: 이 사진으로 내 위치가 드러나는 정도",
+                               elem_classes=["pg-act"])
+                rng = gr.Radio(choices=range_choices, label="어디까지 좁혀질 것 같나요?", elem_classes=["pg-act"])
+                ide = gr.Radio(choices=id_choices, label="신원 위험: 이 사진으로 내가 누구인지 드러나는 정도",
+                               elem_classes=["pg-act"])
+                status = gr.Markdown("")
+
+        def _view(s):
+            c = s.current
+            return (s, RT.header(s), gr.update(choices=RT.choices(s), value=s.idx), RT.display(s),
+                    c.get("location"), c.get("range"), c.get("identity"))
+
+        outs = [st, head, jump, photo, loc, rng, ide]
+
+        def _move(s, idx):
+            saved = RT.go(s, idx, side)
+            return (*_view(s), f"저장함: {saved.name}" if saved else "")
+
+        def _set(s, key, v):
+            if v is None:
+                return s, RT.header(s), gr.update(choices=RT.choices(s), value=s.idx), ""
+            RT.set_value(s, key, v)
+            saved = RT.save(s)
+            return s, RT.header(s), gr.update(choices=RT.choices(s), value=s.idx), (f"저장함" if saved else "")
+
+        prev_btn.click(lambda s: _move(s, s.idx - 1), inputs=[st], outputs=outs + [status])
+        next_btn.click(lambda s: _move(s, s.idx + 1), inputs=[st], outputs=outs + [status])
+        todo_btn.click(lambda s: _move(s, RT.next_unrated(s)), inputs=[st], outputs=outs + [status])
+        jump.input(lambda s, v: _move(s, int(v)), inputs=[st, jump], outputs=outs + [status])
+        loc.input(lambda s, v: _set(s, "location", v), inputs=[st, loc], outputs=[st, head, jump, status])
+        rng.input(lambda s, v: _set(s, "range", v), inputs=[st, rng], outputs=[st, head, jump, status])
+        ide.input(lambda s, v: _set(s, "identity", v), inputs=[st, ide], outputs=[st, head, jump, status])
+        demo.load(_view, inputs=[st], outputs=outs)
+    return demo
+
+
 def launch(demo: gr.Blocks, port: int, **kw) -> Any:
     """127.0.0.1 전용, share 고정 False. allowed_paths는 세션 폴더만."""
     demo.queue(default_concurrency_limit=1)               # GPU 작업은 한 번에 하나
@@ -520,10 +586,29 @@ def main(argv=None) -> None:
     ap.add_argument("--label", default=None, metavar="사진폴더",
                     help="정답 표시 모드 (모델 없음). 정답은 <사진폴더>/../labels/<이름>.json")
     ap.add_argument("--labeler", default=None, help="정답 표시자 이름 (--label 때 필수)")
+    ap.add_argument("--rate", default=None, metavar="사진폴더",
+                    help="사람 평가 모드 (모델 없음, 사진 폴더는 프로젝트 밖이어도 읽기만). "
+                         "결과 outputs/sets/<세트>/ratings/<이름>.json")
+    ap.add_argument("--rater", default=None, help="평가자 이름 (--rate 때 필수)")
+    ap.add_argument("--set", default=None, help="세트 이름 (기본: 사진 폴더 이름)")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     (SESSION_ROOT / L.TMP_NAME).mkdir(parents=True, exist_ok=True)
     report_stale()
+    if args.rate:
+        from pg import photoset as PS
+        from pg import rate as RT
+        if not (args.rater or "").strip():
+            ap.error("--rate 모드에는 --rater <이름>이 필요해요.")
+        try:
+            files, skipped = PS.list_set_images(Path(args.rate))
+            name = PS.safe_set_name(args.set) if args.set else PS.default_set_name(Path(args.rate))
+        except ValueError as e:
+            ap.error(str(e))
+        print(f"사람 평가 모드: 세트 {name}, 사진 {len(files)}장 (같은 이름 중복 {len(skipped)}개 건너뜀), "
+              f"저장 {RT.ratings_path(name, args.rater)}")
+        launch(build_rate_ui(cfg, Path(args.rate), args.rater, name), args.port)
+        return
     if args.label:
         from pg import label as LB
         from pg.config import PROJECT_ROOT

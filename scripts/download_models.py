@@ -6,6 +6,8 @@
     python scripts/download_models.py --only-sam   # SAM(윤곽 마스크) 가중치만 (config sam.model, 기본 sam-vit-huge 약 2.5GB)
     python scripts/download_models.py --only-lora  # 5단계 LoRA 학습·비교에 필요한 것만: SD 1.5 인페인팅 fp16, LaMa, YuNet,
                                                    # PaddleOCR 글자 위치 찾기·한국어 읽기 (paddle_cache/, 설치돼 있으면)
+    python scripts/download_models.py --only-analyze  # 2단계 분석(점수)용만: G-DINO tiny·CLIP B/16(safetensors만, 약 1.3GB),
+                                                      # YuNet, PaddleOCR. SAM 빼고 (노트북 configs/laptop_analyze.yaml)
 
 PaddleOCR 한국어 모델은 OCR을 처음 실행할 때 자동으로 받는다 (paddle_cache/).
 LaMa는 models/big-lama.pt 로 받고, config process.erase 의 sha256(없으면 md5)과 비교한다.
@@ -29,7 +31,13 @@ HF_MODELS = [
     # (설명, 저장소, 받을 파일 패턴 또는 None=전부)
     ("Grounding DINO tiny (위험물 탐지)", "IDEA-Research/grounding-dino-tiny", None),
     ("CLIP ViT-B/16 (재분류·창밖)", "openai/clip-vit-base-patch16",
-     ["*.json", "*.txt", "*.safetensors"]),
+     ["*.json", "*.txt", "*.safetensors", "pytorch_model.bin"]),
+]
+# 2단계 분석용 (safetensors만 — pytorch_model.bin 중복을 받지 않게)
+ANALYZE_MODELS = [
+    ("Grounding DINO tiny (위험물 탐지)", "IDEA-Research/grounding-dino-tiny", ["*.json", "*.txt", "*.safetensors"]),
+    # CLIP 기본 버전에는 safetensors가 없고 pytorch_model.bin만 있음 (약 600MB)
+    ("CLIP ViT-B/16 (재분류·창밖)", "openai/clip-vit-base-patch16", ["*.json", "*.txt", "*.safetensors", "pytorch_model.bin"]),
 ]
 SD_MODEL = ("SD 1.5 인페인팅 fp16 (교체)", "stable-diffusion-v1-5/stable-diffusion-inpainting",
             ["*.json", "*.txt", "*fp16.safetensors"])
@@ -152,7 +160,13 @@ def main() -> None:
     ap.add_argument("--only-lama", action="store_true", help="LaMa(지우기) 가중치만 받음")
     ap.add_argument("--only-sam", action="store_true", help="SAM(윤곽 마스크) 가중치만 받음")
     ap.add_argument("--only-lora", action="store_true", help="5단계 LoRA용만 (SD 인페인팅, LaMa, YuNet, PaddleOCR)")
+    ap.add_argument("--only-analyze", action="store_true", help="2단계 분석용만 (G-DINO tiny, CLIP B/16, YuNet, PaddleOCR)")
     args = ap.parse_args()
+    if args.only_analyze:
+        results = [fetch_hf(*m) for m in ANALYZE_MODELS] + [fetch_yunet(), fetch_paddle()]
+        failed = results.count(False)
+        print(f"\n분석용 가중치 준비: 성공 {len(results) - failed}, 실패 {failed}")
+        sys.exit(1 if failed else 0)
     if args.only_lama:
         sys.exit(0 if fetch_lama() else 1)
     if args.only_sam:
