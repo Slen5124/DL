@@ -101,6 +101,10 @@ Get-Content outputs\lora\laptop_v1\train.log -Wait -Tail 5 -Encoding UTF8       
 & $PY scripts\compare_lora.py --config configs\laptop_lora.yaml --region outputs\<2단계폴더>\<사진폴더>:<요소id>
 ```
 결과 `outputs\lora\compare_laptop\MMDD_HHMM\` (fail_rate.md, metric_examples.jpg, region_01_side.jpg …).
+- 모델(기본·단계)마다 파이프라인을 GPU에서 내리고 시작 (로그 `[i/n] … 시작 — GPU 사용 …GB`, 7GB 넘으면 ★경고),
+  5영역마다 `초/영역 · 남은 분`. 모델당 약 7분 (100영역, 노트북).
+- 일부 단계만: `--steps 2000` (쉼표로 여러 개), `--no-base`. 시드는 영역 번호라 나눠 돌려도 같은 조건.
+- 발표용 한 장: `--showcase 2000` → `showcase.jpg` (기본 SD 가짜 글자 vs LoRA 빈 간판 8곳, 탈락률 제목)
 
 ## 서버가 돌아오면
 노트북 결과(`models\lora\laptop_v1\final`)를 처리에 쓰려면 3단계를 `--config configs\laptop_lora.yaml`로 돌리거나,

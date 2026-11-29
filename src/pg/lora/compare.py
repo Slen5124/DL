@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -46,6 +47,27 @@ def step_models(lora_dir: Path, include_final: bool = False) -> list[Model]:
     fin = Path(lora_dir) / "final"
     if include_final and any(fin.glob("*.safetensors")):
         out.append(("LoRA final", str(fin)))
+    return out
+
+
+def parse_steps(spec: Optional[str]) -> Optional[set[int]]:
+    """'2000' / '500,1500' → {500, 1500}. 없으면 None (전부)."""
+    if not spec:
+        return None
+    return {int(x) for x in str(spec).replace(" ", "").split(",") if x}
+
+
+def select_models(models: Sequence[Model], steps: Optional[set[int]], include_base: bool = True) -> list[Model]:
+    """step_models 결과에서 기본 SD(넣을지)와 고른 단계만."""
+    out: list[Model] = []
+    for label, lora in models:
+        if lora is None:
+            if include_base:
+                out.append((label, lora))
+            continue
+        m = re.search(r"(\d+)$", label)
+        if steps is None or (m and int(m.group(1)) in steps):
+            out.append((label, lora))
     return out
 
 
@@ -100,23 +122,56 @@ def generate_region(img: np.ndarray, m: np.ndarray, engine: ReplaceEngine, promp
     return out, g
 
 
+def gpu_line(gpu_mem: Optional[Callable[[], Optional[dict]]], warn_gb: float) -> str:
+    """'GPU 사용 3.1GB (torch 예약 2.4GB)' + 기준 넘으면 경고. 정보가 없으면 ''."""
+    g = gpu_mem() if gpu_mem else None
+    if not g:
+        return ""
+    s = f"GPU 사용 {g['used']:.2f}GB (torch 예약 {g['reserved']:.2f}GB)"
+    if g["used"] > warn_gb:
+        s += f" ★경고: {warn_gb:g}GB 넘음 — 이전 모델이 안 내려갔거나 다른 프로그램이 GPU를 씀 (느려질 수 있음)"
+    return s
+
+
 def fail_rates(regions: Sequence[tuple[dict, np.ndarray, np.ndarray]], models: Sequence[Model],
                make_engine: EngineFactory, text_det: Callable[[Sequence[np.ndarray]], list], cfg: dict[str, Any],
                cls: str = "shop_sign", log: Callable[[str], None] = print,
-               keep_images: Optional[dict[str, list[np.ndarray]]] = None) -> list[RateResult]:
-    """모델마다 영역 i를 시드 compare.seed + i로 생성 → 글자 위치 찾기 → 가짜 글자 검사 (3단계와 같은 기준)."""
+               keep_images: Optional[dict[str, list[np.ndarray]]] = None,
+               release: Optional[Callable[[], Any]] = None,
+               gpu_mem: Optional[Callable[[], Optional[dict]]] = None,
+               warn_gb: float = 7.0, progress_every: int = 5,
+               clock: Callable[[], float] = time.monotonic) -> list[RateResult]:
+    """모델마다 영역 i를 시드 compare.seed + i로 생성 → 글자 위치 찾기 → 가짜 글자 검사 (3단계와 같은 기준).
+    시드는 영역 번호로 정해지므로 모델 일부만 다시 돌려도 같은 조건. 모델을 시작할 때마다 release()로 이전 모델을
+    GPU에서 내리고 GPU 사용량을 로그(warn_gb 넘으면 경고), progress_every 영역마다 진행·남은 시간."""
     prompt, negative = prompts_for(cls, cfg)
     seed0 = int(ccfg(cfg).get("seed", 2024))
     feather = int(((cfg.get("process", {}) or {}).get("replace", {}) or {}).get("feather", 8))
     out = []
-    for label, lora in models:
+    t_all = clock()
+    total = len(models) * len(regions)
+    for mi, (label, lora) in enumerate(models):
+        if release is not None:
+            release()
+        g0 = gpu_line(gpu_mem, warn_gb)
+        log(f"  [{mi + 1}/{len(models)}] {label} 시작" + (f" — {g0}" if g0 else ""))
         eng = make_engine(effective_lora(cls, lora, cfg))
         res = RateResult(label)
         outs, flats = [], []
+        t0 = clock()
         for i, (r, img, m) in enumerate(regions):
             o, g = generate_region(img, m, eng, prompt, negative, seed0 + i, feather)
             outs.append(o)
             flats.append(flat_candidate(o, m, cfg, g))
+            k = i + 1
+            if progress_every and (k % progress_every == 0 or k == len(regions)):
+                per = (clock() - t0) / k
+                done = mi * len(regions) + k
+                left_model = per * (len(regions) - k)
+                left_all = (clock() - t_all) / done * (total - done)
+                gl = gpu_line(gpu_mem, warn_gb)
+                log(f"    {label} 영역 {k}/{len(regions)}  {per:.1f}초/영역  이 모델 남은 {left_model / 60:.1f}분, "
+                    f"전체 남은 {left_all / 60:.1f}분" + (f"  {gl}" if gl else ""))
         dets = text_det(outs) if outs else []
         for (r, img, m), o, fl, dt in zip(regions, outs, flats, dets):
             fk = fake_text_lines(dt, m, cfg)
@@ -252,12 +307,15 @@ def panel_row(images: Sequence[np.ndarray], titles: Sequence[str], zb: Box, cfg:
 
 
 def compare_photo(pr: PhotoRegion, models: Sequence[Model], make_engine: EngineFactory, cfg: dict[str, Any],
-                  seed: int, redact: bool = True, korean: bool = True) -> dict[str, Any]:
+                  seed: int, redact: bool = True, korean: bool = True,
+                  release: Optional[Callable[[], Any]] = None) -> dict[str, Any]:
     """→ {"side": [처리 전 | 기본 | 마지막 LoRA] 그림, "steps": [기본 | 단계들…] 그림, "outputs": {label: 배열},
     "lora_used": bool}. 처리 전은 발표용 가림, 생성 결과는 마스크 밖 정보만 가림."""
     use = lora_allowed(pr.cls, cfg)
     outs: dict[str, np.ndarray] = {}
     for label, lora in models:
+        if release is not None:              # 이전 모델(파이프라인·LoRA)을 GPU에서 내림
+            release()
         outs[label] = generate_photo(pr, make_engine(effective_lora(pr.cls, lora, cfg)), cfg, seed)
     factor = 1.0 / pr.scale if pr.scale else 1.0
     before = pr.img
@@ -276,3 +334,78 @@ def compare_photo(pr: PhotoRegion, models: Sequence[Model], make_engine: EngineF
     side = panel_row([before, shown[labels[0]], shown[last]], [t_before, labels[0], last + note], zb, cfg)
     steps = panel_row([shown[k] for k in labels], [k + (note if k != labels[0] else "") for k in labels], zb, cfg)
     return {"side": side, "steps": steps, "outputs": outs, "lora_used": use}
+
+
+# ---------------- 발표용: 기본 SD 가짜 글자 vs LoRA 빈 간판 ----------------
+
+def pick_showcase(base: RateResult, lora: RateResult, n: int = 8) -> list[int]:
+    """기본 SD는 가짜 글자로 탈락, LoRA는 통과한 영역 번호(regions 순서) — 기본의 가짜 글자 면적이 큰 순.
+    모자라면 '둘 다 통과지만 LoRA 쪽 가짜 글자 면적이 더 작은' 영역으로 채운다."""
+    pairs = list(zip(base.per_region, lora.per_region))
+    clear = [i for i, (b, l) in enumerate(pairs) if b["fake_fail"] and not l["fake_fail"] and not l["flat"]]
+    clear.sort(key=lambda i: -pairs[i][0]["fake_area"])
+    if len(clear) < n:
+        rest = [i for i, (b, l) in enumerate(pairs)
+                if i not in clear and not l["fake_fail"] and not l["flat"] and b["fake_area"] > l["fake_area"]]
+        rest.sort(key=lambda i: -(pairs[i][0]["fake_area"] - pairs[i][1]["fake_area"]))
+        clear += rest[:n - len(clear)]
+    return clear[:n]
+
+
+def _sheet_font(cfg: dict[str, Any], size: int):
+    """한글 글꼴 (config 글꼴 → Windows 맑은 고딕) → (글꼴, 한글 가능)."""
+    from PIL import ImageFont
+    from pg.redact import _font
+    f, ok = _font(cfg, size)
+    if ok:
+        return f, True
+    for p in ("C:/Windows/Fonts/malgun.ttf", "/usr/share/fonts/truetype/nanum/NanumGothic.ttf"):
+        if Path(p).exists():
+            try:
+                return ImageFont.truetype(p, size), True
+            except OSError:
+                pass
+    return f, False
+
+
+def showcase_sheet(regions: Sequence[tuple[dict, np.ndarray, np.ndarray]], picks: Sequence[int],
+                   base_imgs: Sequence[np.ndarray], lora_imgs: Sequence[np.ndarray], lora_label: str,
+                   cfg: dict[str, Any], cell: int = 300, cols: int = 2, base_rate: Optional[float] = None,
+                   lora_rate: Optional[float] = None) -> Image.Image:
+    """발표용 한 장: 묶음마다 [입력(구멍 표시) | 기본 SD | LoRA], 묶음을 cols열로. 위에 제목·탈락률."""
+    from pg.lora.data import overlay
+    f_head, ko = _sheet_font(cfg, 26)
+    f_col, _ = _sheet_font(cfg, 20)
+    if ko:
+        heads = ["입력 (분홍 = 새로 채울 곳)", "기본 SD", f"{lora_label} (한국 간판 LoRA)"]
+        title = "간판 글자 자리 새로 생성: 기본 SD는 가짜 글자, LoRA는 빈 간판"
+        rate = (f"가짜 글자 탈락률 (검증 100곳): 기본 SD {base_rate:.0%} → {lora_label} {lora_rate:.0%}"
+                if base_rate is not None and lora_rate is not None else "")
+    else:
+        heads = ["input (pink = to fill)", "base SD", lora_label]
+        title = "Sign text region regenerated: base SD fake text vs LoRA blank sign"
+        rate = (f"fake-text fail rate (100 val regions): base {base_rate:.0%} -> {lora_label} {lora_rate:.0%}"
+                if base_rate is not None and lora_rate is not None else "")
+    gap, top, colhead = 16, 84 if rate else 50, 32
+    nrow = (len(picks) + cols - 1) // cols
+    block_w = cell * 3
+    W = block_w * cols + gap * (cols - 1)
+    H = top + colhead + nrow * (cell + 6)
+    sheet = Image.new("RGB", (W, H), (255, 255, 255))
+    d = ImageDraw.Draw(sheet)
+    d.text((8, 8), title, fill=(0, 0, 0), font=f_head)
+    if rate:
+        d.text((8, 46), rate, fill=(170, 20, 40), font=f_col)
+    for c in range(min(cols, max(1, len(picks)))):
+        x0 = c * (block_w + gap)
+        for j, h in enumerate(heads):
+            d.text((x0 + j * cell + 6, top + 4), h, fill=(0, 0, 0), font=f_col)
+    for k, i in enumerate(picks):
+        r, img, m = regions[i]
+        x0 = (k % cols) * (block_w + gap)
+        y0 = top + colhead + (k // cols) * (cell + 6)
+        tiles = [overlay(img, m), base_imgs[i], lora_imgs[i]]
+        for j, t in enumerate(tiles):
+            sheet.paste(Image.fromarray(np.asarray(t)).convert("RGB").resize((cell, cell), Image.LANCZOS),
+                        (x0 + j * cell, y0))
+    return sheet

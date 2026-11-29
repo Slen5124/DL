@@ -460,6 +460,49 @@ def get_sd_inpaint(model_id: str, lora_path: str | Path | None = None, safety_ch
     return _CACHE[key]
 
 
+def release_sd_inpaint() -> int:
+    """캐시된 SD 인페인팅 파이프라인을 전부 내린다 (LoRA 내림 → 캐시에서 삭제 → gc → cuda.empty_cache).
+    LoRA 경로마다 파이프라인이 따로 캐시되므로, 여러 LoRA를 차례로 쓰는 비교(compare_lora)는 모델을 바꿀 때마다
+    불러야 한다 (안 하면 8GB GPU에서 4번째 모델부터 넘쳐 공유 메모리로 → 수십 배 느려짐). 내린 개수."""
+    keys = [k for k in _CACHE if isinstance(k, tuple) and k and k[0] == "sd_inpaint"]
+    for k in keys:
+        pipe = _CACHE.pop(k)
+        unload = getattr(pipe, "unload_lora_weights", None)
+        if k[2] and unload is not None:          # LoRA를 붙인 파이프라인: 어댑터 완전히 제거
+            try:
+                unload()
+            except Exception:
+                pass
+        try:
+            pipe.to("cpu")                       # GPU 텐서 참조를 확실히 끊기
+        except Exception:
+            pass
+        del pipe
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+    return len(keys)
+
+
+def gpu_memory_gb() -> Optional[dict[str, float]]:
+    """GPU 사용량(GB): allocated·reserved(이 프로세스 torch), used(장치 전체 = 전체 − 남은). GPU 없으면 None."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    free, total = torch.cuda.mem_get_info()
+    g = 1024 ** 3
+    return {"allocated": torch.cuda.memory_allocated() / g, "reserved": torch.cuda.memory_reserved() / g,
+            "used": (total - free) / g, "total": total / g}
+
+
 def sd_inpaint(model_id: str, image, mask_image, prompt: str, negative: str, seeds: Sequence[int],
                steps: int = 30, guidance: float = 7.5, lora_path=None, lora_scale: float = 1.0,
                safety_checker: bool = False) -> list[tuple[Any, bool]]:
