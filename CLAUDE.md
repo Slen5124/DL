@@ -89,6 +89,14 @@ delivery_sticker, receipt, id_badge, id_document, payment_card, ticket, screen, 
   - 오탐 대책: 애매한 CLIP '기타'는 OCR 뒤 정보 0개면 제외, 신원 클래스는 clip_agree=False면 클래스만으로 정보 안 생김,
     영어만 있는 자유 글자는 동네 단서 아님, 포함 관계 중복 제거(contain_keep_pairs 예외). 결과 확인: scripts/summarize.py
   - window_view는 창문 영역을 몰라 기본 keep(점수에만 반영)
+  - 송장·배달 스티커(presence_risk_classes): 판 클래스처럼 CLIP 동의 + 확정 정보 없음 → 글자 수와 상관없이 추정.
+    다른 그룹에서 CLIP 1등으로 재분류된 경우(clip_label == 클래스)도 동의로 봄. CLIP 상위 3위라도 확률 < clip.top3_min_prob(0.05)면
+    3위 밖(medicine 0.001 때문에 재분류가 안 되던 문제). 운송장 번호 waybill(숫자 10~13자리, 전화·날짜·금액·사업자번호 제외,
+    waybill_classes에서만, 신원 0.60, 민감한 줄). 송장류는 패턴이 없으면 다시 읽기 2배 확대 (ocr.retry_always·retry_scale)
+  - 원본 해상도로 다시 읽기 (ocr.original_reread): 글씨 작은 물건(retry_always + document_classes + payment_card)에서 작업 사본으로
+    패턴이 안 나오면 <이름>_original.jpg에서 잘라 한 번 더 (긴 변 original_max_long_side 3200, 문서는 조각), 바로 → 180°
+    (거꾸로 붙은 송장, original_rotations). 새 패턴이 나올 때만 받고 좌표는 작업 사본으로 되돌림. 로그 '원본 다시 읽기 n개 (성공 m)'.
+    안심번호 050x는 전화(phone_full), 0으로 시작하는 숫자는 운송장 아님
 - 2단계 남은 것: 자동 정답 COCO 내보내기, 갤러리 얼굴 블러
 - 3단계 완료(파드 실행 확인): src/pg/process/ (masks·ops·qa·core·__main__),
   `python -m pg.process --analysis <2단계 결과>`, scripts/smoke_pod_process.sh

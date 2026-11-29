@@ -33,7 +33,8 @@ def _only_digits(s: str) -> str:
 
 # ---------- 개별 패턴 ----------
 
-_PHONE_FULL = re.compile(r"(?<!\d)(01[016789]|0[2-6]\d?)[-.\s]?(\d{3,4})[-.\s]?(\d{4})(?!\d)")
+# 050x: 안심번호(택배 송장의 받는 사람 가상 번호 0508-xxxx-xxxx 등) — 휴대폰처럼 개인 번호로 봄
+_PHONE_FULL = re.compile(r"(?<!\d)(01[016789]|050\d|0[2-6]\d?)[-.\s]?(\d{3,4})[-.\s]?(\d{4})(?!\d)")
 _PHONE_MASKED = re.compile(r"(?<!\d)(?:01[016789][-.\s]?)?[*xX]{3,4}[-.\s]?(\d{4})(?!\d)")
 # 대표번호 15xx·16xx·18xx-xxxx (업체 번호)
 _PHONE_REP = re.compile(r"(?<![\d-])(1[568]\d{2})[-.\s]?(\d{4})(?!\d)")
@@ -258,6 +259,32 @@ def find_card_masked(text: str) -> list[PatternHit]:
 
 
 # 사업자등록번호 000-00-00000 (가게 번호 → 위치 단서)
+# 운송장 번호: 숫자 10~13자리 (하이픈·공백 허용). 더 긴 숫자 줄의 일부(카드번호 16자리 등)는 안 잡히게
+# 앞뒤에 숫자·'구분자+숫자'가 없을 때만. 전화번호·대표번호·사업자번호 모양, 날짜로 시작하는 숫자(YYYYMMDD…),
+# 금액(콤마·뒤에 '원')은 제외. 송장·배달 스티커에서만 정보가 된다 (info.element_info, config waybill_classes).
+_WAYBILL = re.compile(r"(?<!\d)(?<!\d[ -])(\d(?:[ -]?\d){9,12})(?![ -]?\d)")
+_DATE_START = re.compile(r"^(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])")
+
+
+def find_waybill(text: str) -> list[PatternHit]:
+    hits = []
+    for m in _WAYBILL.finditer(text):
+        raw = m.group(1)
+        digits = _only_digits(raw)
+        if not 10 <= len(digits) <= 13 or text[m.end():m.end() + 3].lstrip().startswith("원"):
+            continue
+        if digits.startswith("0"):
+            continue                                  # 0으로 시작 = 전화·안심번호 모양 (운송장 번호는 0으로 시작하지 않음)
+        if _PHONE_FULL.search(raw) or _PHONE_REP.fullmatch(raw) or _BIZ_NO.fullmatch(raw):
+            continue                                  # 전화번호가 들어 있음 ("…로 12 010-1234-5678" = 번지 + 전화)
+        if any(len(g) < 3 for g in re.split(r"[ -]", raw)):
+            continue                                  # 구분자가 있으면 묶음마다 3자리 이상 (운송장 6123-4567-8901 등)
+        if _DATE_START.match(digits):
+            continue
+        hits.append(PatternHit("waybill", digits, raw))
+    return hits
+
+
 _BIZ_NO = re.compile(r"(?<![\d-])(\d{3})-(\d{2})-(\d{5})(?![\d-])")
 
 
@@ -267,7 +294,7 @@ def find_business_no(text: str) -> list[PatternHit]:
 
 PATTERN_FUNCS: list[Callable[[str], list[PatternHit]]] = [
     find_card_number, find_card_masked, find_business_no, find_rrn, find_phone, find_plate, find_road_address,
-    find_apt_unit, find_dong_name, find_booking_ref, find_name,
+    find_apt_unit, find_dong_name, find_booking_ref, find_name, find_waybill,
 ]
 
 
@@ -297,6 +324,8 @@ def find_patterns(text: str, name_stopwords=None, myeon_stopwords=None, booking_
             # 카드번호 일부가 전화번호로 다시 잡히는 것 방지
             if h.type.startswith("phone") and any(_only_digits(h.raw) in c for c in card_digits):
                 continue
+            if h.type == "waybill" and any(h.value in c for c in card_digits):
+                continue                              # 카드번호(13자리)를 운송장으로 또 세지 않음
             key = (h.type, h.value)
             if key not in seen:
                 seen.add(key)

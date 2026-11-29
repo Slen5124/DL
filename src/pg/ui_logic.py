@@ -44,7 +44,7 @@ TMP_NAME = "_gradio_tmp"
 INFO_LABELS = {
     "exact_address": "정확한 주소", "unit_number": "동·호수", "neighborhood_clue": "동네 단서",
     "weak_clue": "약한 동네 단서", "vehicle_plate": "차량 번호", "name": "이름", "phone_full": "전화번호",
-    "phone_partial": "전화번호 일부", "booking_ref": "예약번호", "critical_id": "핵심 신분 정보",
+    "phone_partial": "전화번호 일부", "booking_ref": "예약번호", "waybill": "운송장 번호", "critical_id": "핵심 신분 정보",
     "card_masked": "가려진 카드번호", "affiliation": "소속", "face": "얼굴", "name_combo": "이름+연락처 조합",
 }
 TIER_LABELS = {"confirmed": "확정 위험", "inferred": "추정 위험 · 확인 필요", "weak": "약한 후보"}

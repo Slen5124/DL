@@ -48,6 +48,7 @@ info_weights:
   phone_full:        {location: 0.00, identity: 0.60}
   phone_partial:     {location: 0.00, identity: 0.20}
   booking_ref:       {location: 0.00, identity: 0.60}
+  waybill:           {location: 0.00, identity: 0.60}   # 운송장 번호 (예약번호와 같은 무게)
   critical_id:       {location: 0.00, identity: 0.95}
   affiliation:       {location: 0.30, identity: 0.25}
   face:              {location: 0.00, identity: 0.15}   # 얼굴 1개 기준. 여러 개는 아래 faces로 하나로 묶음
@@ -69,6 +70,11 @@ line_classes: [receipt, parcel_mail, delivery_sticker, screen, ticket, medicine,
 # 판 클래스: 글자 모양이 정해진 판(주소판·동호수판·번호판). CLIP이 동의하고 확정 정보가 하나도 안 나왔으면
 # 읽힌 글자 수와 상관없이 추정 위험 (예: 번호판을 "4=4068-"처럼 엉터리로 읽어 패턴이 안 맞는 경우)
 plate_classes: [address_sign, apt_unit, license_plate]
+# 존재 자체가 위험한 물건: 판 클래스와 같은 규칙 (CLIP 동의 + 확정 정보 없음 → 글자 수와 상관없이 추정 위험).
+# 송장은 글씨가 작고 기울어 엉터리로 읽히기 쉬움. 다른 그룹에서 CLIP 1등 클래스로 재분류된 경우(clip_label == 클래스)도 동의로 봄
+presence_risk_classes: [parcel_mail, delivery_sticker]
+# 운송장 번호(숫자 10~13자리)를 신원 정보 waybill로 보는 클래스 (배송 조회로 받는 사람 정보 일부)
+waybill_classes: [parcel_mail, delivery_sticker]
 
 # 후보 등급 (risk_tier)
 #   confirmed(확정): 글자·QR·얼굴에서 점수에 들어가는 정보가 나옴 → 기본 처리 선택
@@ -314,6 +320,9 @@ clip:
   # 1등이 '기타'인데 위 기준에 못 미치면(애매) OCR까지 보낸 뒤, 그 요소에서 나오는 정보 항목이 0개면 제외
   # 다른 그룹이라도 CLIP 1등 확률이 이 값 이상이고 G-DINO 클래스가 CLIP 상위 3위 밖이면 CLIP 1등으로 바꿈
   cross_group_threshold: 0.45
+  # 상위 3위 안이라도 확률이 이 값보다 작으면 '3위 밖'으로 봄 (2등 뒤가 모두 0에 가까우면 0.001도 3위가 되는 문제:
+  # 택배 송장을 G-DINO가 medicine으로 잡고 CLIP은 parcel_mail 0.74 / medicine 0.001 → 예전엔 medicine 유지)
+  top3_min_prob: 0.05
   # 같은 그룹 안에서만 CLIP 1등 클래스로 바꿈
   reclass_groups:
     card: [id_badge, id_document, payment_card]
@@ -392,6 +401,15 @@ ocr:
   retry_below_chars: 2
   retry_min_short_side: 128
   retry_max_upscale: 8.0
+  # 글씨가 작은 물건은 다시 읽기 때 짧은 변 기준과 상관없이 최소 이만큼 키움 (송장 상자가 커도 글자는 작음)
+  retry_scale: {parcel_mail: 2.0, delivery_sticker: 2.0}
+  retry_always: [parcel_mail, delivery_sticker]   # 패턴이 하나도 안 나왔으면 글자를 읽었어도 확대해서 한 번 더
+  # 원본 해상도로 다시 읽기: 글씨 작은 물건(retry_always + document_classes + payment_card)에서 작업 사본(긴 변 2048)으로
+  # 패턴이 안 나오면 원본 사본(<이름>_original.jpg, 회전 반영)에서 잘라 한 번 더. 새 패턴이 나올 때만 받음, 요소당 한 번
+  original_reread: true
+  original_max_long_side: 3200   # 원본에서 자른 영역이 이보다 크면 줄임 (그다음 문서는 max_long_side 조각으로)
+  original_rotations: [0, 180]   # 바로 읽어 패턴이 없으면 180° 돌려 한 번 더 (거꾸로 붙은 송장). 좌표는 되돌려 저장
+  retry_max_long_side: 2560  # retry_scale로 키울 때 긴 변 상한
 
 # 마스크 넓히기 (작업 사본 기준 픽셀)
 # SAM 윤곽 마스크 (2단계 mask 단계에서 상자 → 물체 윤곽). 실패하면 상자 마스크로 대체하고 사유 기록.
@@ -609,13 +627,13 @@ explain:
     level_names: {0: 없음, 1: 외모만, 2: 검색 가능, 3: 특정 가능, 4: 도용 위험}
     single:                # 항목 하나로 정해지는 단계
       1: [face, phone_partial]
-      2: [name, affiliation, booking_ref, vehicle_plate, phone_full, card_masked]
+      2: [name, affiliation, booking_ref, waybill, vehicle_plate, phone_full, card_masked]
       4: [critical_id]
     combos:                # 조합 (all의 각 묶음이 하나 이상 있을 때)
       - {name: name_combo, level: 3, all: [[name_combo]]}                              # 이름 + 연락처·소속
       - {name: name_address, level: 3, all: [[name], [exact_address, unit_number]]}    # 송장 이름 + 주소
       - {name: face_name, level: 3, all: [[face], [name]]}
-    type_labels: {face: 얼굴, phone_partial: 일부 전화번호, name: 이름, affiliation: 소속, booking_ref: 예약번호,
+    type_labels: {face: 얼굴, phone_partial: 일부 전화번호, name: 이름, affiliation: 소속, booking_ref: 예약번호, waybill: 운송장 번호,
                   vehicle_plate: 차량 번호판, phone_full: 전화번호, card_masked: 가려진 카드번호, critical_id: 주민·카드번호·신분증,
                   name_combo: 이름 + 연락처·소속, name_address: 이름 + 주소, face_name: 얼굴 + 이름}
 

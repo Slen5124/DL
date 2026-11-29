@@ -41,7 +41,7 @@ INFO_LABELS = {  # 정보 종류 (값은 쓰지 않음)
     "exact_address": ("정확한 주소", "exact address"), "unit_number": ("동·호수", "unit number"),
     "neighborhood_clue": ("동네 단서", "neighborhood clue"), "vehicle_plate": ("차량 번호", "vehicle plate"),
     "name": ("이름", "name"), "phone_full": ("전화번호", "phone"), "phone_partial": ("전화번호 일부", "partial phone"),
-    "booking_ref": ("예약번호", "booking ref"), "critical_id": ("핵심 신분 정보", "critical ID"),
+    "booking_ref": ("예약번호", "booking ref"), "waybill": ("운송장 번호", "waybill no."), "critical_id": ("핵심 신분 정보", "critical ID"),
     "affiliation": ("소속", "affiliation"), "face": ("얼굴", "face"), "name_combo": ("이름+연락처 조합", "name combo"),
     "card_masked": ("가려진 카드번호", "masked card no."), "weak_clue": ("약한 동네 단서", "weak place clue"),
 }

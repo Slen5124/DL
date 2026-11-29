@@ -9,6 +9,7 @@ ClipReclassStage (OCR 앞): G-DINO 후보 상자를 잘라 14종 설명 문장 +
   같은 클래스 또는 같은 그룹(reclass_groups)        1등 클래스로                         True
   다른 그룹, 1등 ≥ cross_group_threshold 이고
     G-DINO 클래스가 CLIP 상위 3위 밖                 CLIP 1등 클래스로                    False
+    (확률 top3_min_prob 미만이면 3위 안이어도 밖으로 봄)
   그 외                                             클래스 유지                          False
 
 ClipConfirmStage (OCR 뒤): 애매한 기타(clip_label="other", clip_agree=False)는
@@ -74,7 +75,8 @@ def decide(cls: str, probs: dict[str, float], cfg: dict[str, Any]) -> Decision:
     ranked = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
     top, p1 = ranked[0]
     p2 = ranked[1][1] if len(ranked) > 1 else 0.0
-    top3 = [k for k, _ in ranked[:3]]
+    floor = float(c.get("top3_min_prob", 0.0))
+    top3 = [k for k, v in ranked[:3] if v >= floor]     # 0에 가까운 3위는 '3위 안'으로 치지 않음
     if top == OTHER:
         if p1 >= c.get("reject_threshold", 0.6) and p1 - p2 >= c.get("reject_margin", 0.15):
             return Decision(True, cls, top, False)

@@ -27,11 +27,11 @@ from PIL import Image, ImageDraw, ImageFont
 from pg.config import project_path
 from pg.schema import Element
 
-ID_PATTERNS = {"name", "card_number", "card_masked", "rrn", "booking_ref"}
+ID_PATTERNS = {"name", "card_number", "card_masked", "rrn", "booking_ref", "waybill"}
 ADDRESS_PATTERNS = {"road_address", "apt_unit", "dong"}
 PHONE_PATTERNS = {"phone_full", "phone_partial"}
 ID_REASONS = {"card_digits", "card_name", "digits"}          # lines.line_reason 중 신원 쪽
-ID_INFO = {"name", "phone_full", "phone_partial", "card_masked", "critical_id", "booking_ref"}
+ID_INFO = {"name", "phone_full", "phone_partial", "card_masked", "critical_id", "booking_ref", "waybill"}
 ADDRESS_INFO = {"exact_address", "unit_number"}
 DEFAULTS = {
     "redact_before": True, "redact_faces": False,
@@ -77,6 +77,7 @@ def _poly_box(poly: Sequence[Sequence[float]]) -> Optional[list[float]]:
 # 정보 종류 → 그 정보를 덮었다고 볼 줄 이유. 빈 집합(핵심 신분 정보)은 줄로 덮을 수 없음 → 요소 상자
 COVERED_BY = {"name": {"name"}, "phone_full": {"mobile"}, "phone_partial": {"mobile"},
               "card_masked": {"card_masked", "card_number", "card_digits", "digits"}, "booking_ref": {"booking_ref"},
+              "waybill": {"waybill", "digits"},
               "critical_id": set(), "exact_address": {"address"}, "unit_number": {"address"}}
 
 

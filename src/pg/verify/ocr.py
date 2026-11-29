@@ -9,6 +9,9 @@
   글자가 더 많이 읽힌 결과를 쓴다. 뒤집어 읽은 결과는 한글 음절 2개 이상이거나 패턴이 있을 때만 인정 → ocr_mirrored=True (다각형 좌표는 되돌림)
 - text_lines: 못 읽은 줄까지 모든 줄 (작업 사본 좌표) / ocr_text: 글자 있는 줄을 위→아래, 왼→오 순으로 공백으로 이음
 - ocr_conf: 글자 있는 줄의 평균 / text_polygons: 글자 있는 줄의 다각형 / patterns: find_patterns
+- 원본 해상도로 다시 읽기(ocr.original_reread): 글씨 작은 물건(retry_always + document_classes + payment_card)에서
+  작업 사본으로 패턴이 안 나오면 <이름>_original.jpg에서 같은 곳을 잘라 한 번 더 (긴 변 original_max_long_side, 문서는 조각).
+  새로 패턴이 나올 때만 받고 좌표는 작업 사본 기준으로 되돌림. 로그 '원본 다시 읽기 n개 (성공 m)'
 - 문서류·결제 카드는 줄마다 민감한 줄 표시 (verify.lines.mark_sensitive)
 """
 from __future__ import annotations
@@ -17,7 +20,7 @@ import copy
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -123,12 +126,16 @@ class Job:
     ox: float = 0.0
     oy: float = 0.0
     flip: bool = False
+    h: int = 0                    # 확대된 crop 전체 세로 (180° 돌리기 되돌릴 때)
+    rot180: bool = False          # crop을 180° 돌려 읽음 (거꾸로 붙은 송장)
 
     def to_work(self, poly) -> list[list[float]]:
         out = []
         for px, py in poly:
             px = float(px) + self.ox
             py = float(py) + self.oy
+            if self.rot180:
+                px, py = self.w - px, self.h - py
             if self.flip:
                 px = self.w - px
             out.append([round(self.x0 + px / self.f, 1), round(self.y0 + py / self.f, 1)])
@@ -147,11 +154,18 @@ def _crop_box(e: Element, img: Image.Image, cfg: dict[str, Any]):
 
 def first_jobs(e: Element, img: Image.Image, cfg: dict[str, Any]) -> list[tuple[Job, np.ndarray]]:
     """첫 읽기. 긴 문서는 줄이지 않고 겹치는 조각으로."""
-    o = cfg.get("ocr", {}) or {}
     x0, y0, x1, y1 = _crop_box(e, img, cfg)
     if x1 - x0 < 2 or y1 - y0 < 2:
         return []
-    crop = img.crop((x0, y0, x1, y1))
+    return jobs_from_crop(e, img.crop((x0, y0, x1, y1)), x0, y0, 1.0, cfg)
+
+
+def jobs_from_crop(e: Element, crop: Image.Image, x0: float, y0: float, k: float,
+                   cfg: dict[str, Any]) -> list[tuple[Job, np.ndarray]]:
+    """자른 그림 → OCR 작업. (x0, y0) = crop 왼쪽 위의 작업 사본 좌표, k = crop 픽셀 / 작업 사본 픽셀
+    (작업 사본에서 자르면 1, 원본에서 자르면 원본/작업 배율). Job.f = k × 추가 확대·축소라서 결과는 작업 사본 좌표로 돌아온다.
+    긴 문서는 줄이지 않고 겹치는 조각으로 (doc_tile)."""
+    o = cfg.get("ocr", {}) or {}
     w, h = crop.size
     max_long = int(o.get("max_long_side", 1280) or 0)
     up = upscale_factor(w, h, o.get("min_short_side", 48), o.get("max_upscale", 4.0))
@@ -159,7 +173,7 @@ def first_jobs(e: Element, img: Image.Image, cfg: dict[str, Any]) -> list[tuple[
         f = resize_factor(w, h, o.get("min_short_side", 48), o.get("max_upscale", 4.0), max_long)
         if f != 1.0:
             crop = crop.resize((max(1, round(w * f)), max(1, round(h * f))), Image.BICUBIC)
-        return [(Job(e, x0, y0, f, crop.width), np.asarray(crop))]
+        return [(Job(e, x0, y0, f * k, crop.width, h=crop.height), np.asarray(crop))]
     # 조각 나누기: 짧은 변은 max_long 이하로, 긴 변 방향으로 max_long 길이 조각을 overlap만큼 겹치게
     f = min(up, max_long / min(w, h)) if min(w, h) * up > max_long else up
     ov = float(o.get("doc_tile_overlap", 0.15))
@@ -175,10 +189,71 @@ def first_jobs(e: Element, img: Image.Image, cfg: dict[str, Any]) -> list[tuple[
     for i in range(n):
         s = int(round(min(i * step, max(0, L - max_long))))
         if w >= h:
-            jobs.append((Job(e, x0, y0, f, arr.shape[1], ox=s), arr[:, s:s + max_long]))
+            jobs.append((Job(e, x0, y0, f * k, arr.shape[1], ox=s, h=arr.shape[0]), arr[:, s:s + max_long]))
         else:
-            jobs.append((Job(e, x0, y0, f, arr.shape[1], oy=s), arr[s:s + max_long, :]))
+            jobs.append((Job(e, x0, y0, f * k, arr.shape[1], oy=s, h=arr.shape[0]), arr[s:s + max_long, :]))
     return jobs
+
+
+# ---------------- 원본 해상도로 다시 읽기 ----------------
+
+def original_path_for(work_path: Path) -> Optional[Path]:
+    """작업 사본 <이름>_work.jpg 옆의 원본 사본 <이름>_original.jpg (pg.preprocess.prepare_input). 없으면 None."""
+    p = Path(work_path)
+    if not p.name.endswith("_work.jpg"):
+        return None
+    q = p.with_name(p.name[: -len("_work.jpg")] + "_original.jpg")
+    return q if q.is_file() else None
+
+
+def open_original(path: Path) -> Image.Image:
+    """원본 사본 열기 (EXIF 회전 반영 — prepare_input이 이미 반영해 저장하지만, 회전 정보가 남은 원본에도 맞게)."""
+    from PIL import ImageOps
+    with Image.open(path) as im:
+        return ImageOps.exif_transpose(im).convert("RGB")
+
+
+def original_targets(elements: Sequence[Element], cfg: dict[str, Any]) -> list[Element]:
+    """원본 다시 읽기 대상: 글씨 작은 물건(ocr.retry_always + document_classes + payment_card) 중 패턴이 안 나온 것."""
+    o = cfg.get("ocr", {}) or {}
+    classes = set(o.get("retry_always", []) or []) | set(cfg.get("document_classes", []) or []) | {"payment_card"}
+    classes |= set(o.get("original_extra_classes", []) or [])
+    return [e for e in elements if e.cls in classes and e.bbox and not e.patterns]
+
+
+def original_jobs(e: Element, work_size: tuple[int, int], orig: Image.Image,
+                  cfg: dict[str, Any], rotation: int = 0) -> list[tuple[Job, np.ndarray]]:
+    """요소 상자(작업 사본, 여유 포함)를 원본 좌표로 바꿔 원본에서 자름 → 긴 변 original_max_long_side 상한으로 줄이고
+    jobs_from_crop (필요하면 조각). 결과 좌표는 Job이 작업 사본 좌표로 되돌림."""
+    o = cfg.get("ocr", {}) or {}
+    W, H = work_size
+    s = orig.width / W if W else 1.0                       # 원본 픽셀 / 작업 사본 픽셀
+    margin = o.get("doc_margin", o.get("margin", 0.10)) if _is_doc(e, cfg) else o.get("margin", 0.10)
+    x0, y0, x1, y1 = expand_box(e.bbox, margin, W, H)
+    X0, Y0 = max(0, int(math.floor(x0 * s))), max(0, int(math.floor(y0 * s)))
+    X1, Y1 = min(orig.width, int(math.ceil(x1 * s))), min(orig.height, int(math.ceil(y1 * s)))
+    if X1 - X0 < 2 or Y1 - Y0 < 2:
+        return []
+    crop = orig.crop((X0, Y0, X1, Y1))
+    k = s
+    cap = int(o.get("original_max_long_side", 3200) or 0)
+    if cap and max(crop.size) > cap:                        # 너무 크면 긴 변 상한으로 줄임
+        r = cap / max(crop.size)
+        crop = crop.resize((max(1, round(crop.width * r)), max(1, round(crop.height * r))), Image.LANCZOS)
+        k = s * r
+    if rotation == 180:                                     # 거꾸로 붙은 송장: 돌려 읽고 좌표는 Job.rot180으로 되돌림
+        crop = crop.transpose(Image.ROTATE_180)
+        return [(replace(j, rot180=True), a) for j, a in jobs_from_crop(e, crop, X0 / s, Y0 / s, k, cfg)]
+    return jobs_from_crop(e, crop, X0 / s, Y0 / s, k, cfg)
+
+
+def retry_min_scale(e: Element, w: int, h: int, cfg: dict[str, Any]) -> float:
+    """config ocr.retry_scale[클래스]배 (긴 변 retry_max_long_side 상한). 해당 없으면 0."""
+    o = cfg.get("ocr", {}) or {}
+    want = float((o.get("retry_scale", {}) or {}).get(e.cls, 0) or 0)
+    if want <= 0 or max(w, h) <= 0:
+        return 0.0
+    return min(want, float(o.get("retry_max_long_side", 2560)) / max(w, h))
 
 
 def retry_job(e: Element, img: Image.Image, cfg: dict[str, Any], flip: bool) -> Optional[tuple[Job, np.ndarray]]:
@@ -190,6 +265,7 @@ def retry_job(e: Element, img: Image.Image, cfg: dict[str, Any], flip: bool) -> 
     w, h = crop.size
     f = resize_factor(w, h, o.get("retry_min_short_side", 128), o.get("retry_max_upscale", 8.0),
                       o.get("max_long_side", 1280))
+    f = max(f, retry_min_scale(e, w, h, cfg))     # 글씨 작은 물건(송장 등): 상자가 커도 최소 retry_scale배
     if f != 1.0:
         crop = crop.resize((max(1, round(w * f)), max(1, round(h * f))), Image.BICUBIC)
     if flip:
@@ -233,9 +309,13 @@ def mirror_plausible(e: Element) -> bool:
     return len(re.findall(r"[가-힣]", e.ocr_text)) >= 2 or bool(e.patterns)
 
 
-def needs_retry(e: Element, cfg: dict[str, Any]) -> bool:
+def needs_retry(e: Element, cfg: dict[str, Any], flip: bool = False) -> bool:
+    """읽힌 글자가 retry_below_chars 미만이면 다시 읽기. 글씨 작은 물건(ocr.retry_always: 송장·배달 스티커)은
+    패턴(운송장·이름·전화…)이 하나도 안 나왔으면 글자를 읽었어도 확대해서 한 번 더 (뒤집기는 예전 조건만)."""
     o = cfg.get("ocr", {}) or {}
-    return read_chars(e, cfg) < int(o.get("retry_below_chars", 2))
+    if read_chars(e, cfg) < int(o.get("retry_below_chars", 2)):
+        return True
+    return (not flip) and e.cls in (o.get("retry_always", []) or []) and not e.patterns
 
 
 class OcrStage:
@@ -272,10 +352,49 @@ class OcrStage:
 
         if o.get("retry", True):
             note += self._retry(engine, img, [e for e in done if needs_retry(e, cfg)], cfg, opts)
+        if o.get("original_reread", True):
+            note += self._original(engine, image_path, img.size, original_targets(done, cfg), cfg, opts)
         for e in done:
             mark_sensitive(e, cfg)
         self.extras["note"] = note
         return elements
+
+    def _original(self, engine: Engine, image_path: Path, work_size: tuple[int, int], need: list[Element],
+                  cfg: dict[str, Any], opts) -> str:
+        """원본 해상도로 다시 읽기 (요소당 한 번). 새로 패턴이 나오면 받고, 아니면 기존 결과 유지.
+        원본이 작업 사본보다 크지 않으면(줄이지 않은 사진) 하지 않음."""
+        if not need:
+            return ""
+        path = original_path_for(image_path)
+        if path is None:
+            return ""
+        orig = open_original(path)
+        if orig.width <= work_size[0] * 1.05:
+            return ""
+        t0 = time.perf_counter()
+        ok, rot_ok = 0, 0
+        todo = list(need)
+        for rot in [int(r) for r in ((cfg.get("ocr", {}) or {}).get("original_rotations") or [0])]:
+            if not todo:
+                break
+            jobs = [j for e in todo for j in original_jobs(e, work_size, orig, cfg, rotation=rot)]
+            res = run_jobs(engine, jobs) if jobs else {}
+            left = []
+            for e in todo:
+                lines = res.get(e.id, [])
+                c = copy.copy(e)
+                fill_from_lines(c, merge_tile_lines(lines), opts)
+                if lines and c.patterns:                 # 대상은 패턴이 없던 요소 → 패턴이 생기면 받음
+                    e.text_lines, e.text_polygons = c.text_lines, c.text_polygons
+                    e.ocr_text, e.ocr_conf, e.patterns = c.ocr_text, c.ocr_conf, c.patterns
+                    e.ocr_mirrored = False
+                    ok += 1
+                    rot_ok += int(rot != 0)
+                else:
+                    left.append(e)
+            todo = left
+        rot_note = f", 180° {rot_ok}" if rot_ok else ""
+        return f" | 원본 다시 읽기 {len(need)}개 (성공 {ok}{rot_note}) {time.perf_counter() - t0:.2f}s"
 
     def _retry(self, engine: Engine, img: Image.Image, need: list[Element], cfg: dict[str, Any], opts) -> str:
         """(1) 확대해서 → (2) 뒤집어서. 글자가 더 많이 읽힌 결과만 받아들인다."""
@@ -287,14 +406,15 @@ class OcrStage:
         def better(e: Element, lines: list[Line], flip: bool) -> Optional[Element]:
             c = copy.copy(e)
             fill_from_lines(c, lines, opts)
-            if read_chars(c, cfg) <= read_chars(e, cfg):
+            new_pattern = bool(c.patterns) and not e.patterns     # 확대해서 패턴이 새로 나오면 글자 수가 같아도 받음
+            if read_chars(c, cfg) <= read_chars(e, cfg) and not new_pattern:
                 return None
             if flip and not mirror_plausible(c):       # 뒤집어 읽은 결과는 더 엄격하게
                 return None
             return c
 
         for flip in (False, True):
-            todo = [e for e in need if needs_retry(e, cfg)]
+            todo = [e for e in need if needs_retry(e, cfg, flip)]
             jobs = [j for j in (retry_job(e, img, cfg, flip) for e in todo) if j is not None]
             if not jobs:
                 continue

@@ -237,6 +237,9 @@ def element_info(e: Element, cfg: dict[str, Any]) -> list[tuple[str, str, float]
                     out.append(item)
             elif p.type == "business_no":
                 out.append(("neighborhood_clue", "bizno:" + p.value, text_conf))
+            elif p.type == "waybill":                # 운송장 번호: 송장·배달 스티커만 (배송 조회로 받는 사람 정보 일부)
+                if e.cls in (cfg.get("waybill_classes", []) or []):
+                    out.append(("waybill", p.value, text_conf))
             elif p.type == "phone_local":            # 라벨 뒤 지역번호 없는 가게 번호: 간판류·스티커류만
                 if e.cls in (cfg.get("phone_local_for", []) or []):
                     out.append(("neighborhood_clue", "phone:" + p.value, text_conf))
@@ -344,12 +347,27 @@ def touches_edge(e: Element, image_size: tuple[int, int], margin: float) -> bool
     return x1 <= W * margin or y1 <= H * margin or x2 >= W * (1 - margin) or y2 >= H * (1 - margin)
 
 
+def presence_risk(e: Element, cfg: dict[str, Any]) -> bool:
+    """존재 자체가 위험한 물건 (판 클래스 plate_classes + 송장·배달 스티커 presence_risk_classes):
+    CLIP이 동의하고 확정 정보가 없으면 읽힌 글자 수와 상관없이 추정 위험."""
+    return e.cls in set((cfg.get("plate_classes", []) or []) + (cfg.get("presence_risk_classes", []) or []))
+
+
+def clip_supports(e: Element, cfg: dict[str, Any]) -> bool:
+    """추정 위험의 CLIP 조건: clip_agree=True. 존재 위험 물건(presence_risk_classes)은 CLIP 1등 라벨이 지금 클래스와
+    같아도 인정 — 다른 그룹에서 CLIP 1등 클래스로 재분류된 경우(G-DINO 'medicine' → CLIP 'parcel_mail')는
+    clip_agree가 False로 남지만 CLIP 자신은 그 클래스라고 본 것. CLIP이 다른 클래스라고 보면 해당 없음."""
+    if e.clip_agree is True:
+        return True
+    return e.cls in (cfg.get("presence_risk_classes", []) or []) and bool(e.clip_label) and e.clip_label == e.cls
+
+
 def inferred_eligible(e: Element, cfg: dict[str, Any], image_size: Optional[tuple[int, int]] = None) -> bool:
     """추정 위험이 될 수 있는 요소: CLIP 동의 + 대상 클래스 + 크기 + 탐지 확신도 기준.
     사진 크기(image_size, 작업 사본)를 알면 가장자리에 잘린 상자·사진 대비 너무 작은 상자도 제외.
     text_scan 후보는 제외 (글자가 있어서 찾은 후보라 '읽어서 정보가 나오면 confirmed, 아니면 weak')."""
     c = _icfg(cfg)
-    if not (e.source != "text_scan" and e.clip_agree is True
+    if not (e.source != "text_scan" and clip_supports(e, cfg)
             and e.cls in (c.get("classes", []) or []) and big_enough(e, cfg)):
         return False
     if e.det_conf < float(c.get("min_det_conf", 0.0)):
@@ -378,9 +396,9 @@ def risk_tier(e: Element, cfg: dict[str, Any], image_size: Optional[tuple[int, i
         return "inferred" if (not e.qr_data and big_enough(e, cfg)) else "weak"
     if any(not v.startswith(CLASS_ONLY_PREFIXES) for _, v, _ in scored):
         return "confirmed"                           # 글자·QR에서 정보가 읽힘
-    plate = e.cls in (cfg.get("plate_classes", []) or [])
+    plate = presence_risk(e, cfg)
     if inferred_eligible(e, cfg, image_size) and (not is_read(e, cfg) or (base and not scored) or plate):
-        # 못 읽음, 또는 읽은 정보가 모두 확신도 미달, 또는 판 클래스인데 확정 정보 없음(엉터리로 읽힘)
+        # 못 읽음, 또는 읽은 정보가 모두 확신도 미달, 또는 판·송장류인데 확정 정보 없음(엉터리로 읽힘)
         return "inferred"
     if scored:
         return "confirmed"                           # 클래스만으로 생긴 정보 (CLIP을 안 돌린 예전 결과 등)
